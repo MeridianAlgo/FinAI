@@ -246,10 +246,12 @@ jobs:
           GRAD_ACCUM: '8'
           BATCH_SIZE: '1'
           LEARNING_RATE: '3e-5'
-          # Reduced 384 -> 256: activation memory scales with sequence length and is the
-          # dominant term in the backward-pass peak on the CPU runner. 256 still gives the
-          # model meaningful context while keeping peak RAM well under the 13GB hard cap.
-          BLOCK_SIZE: '256'
+          # 256 -> 768 (v1.2.0). Modern instruction data has ~450-token answers: at 256
+          # only 3% of Finance-Instruct-500k fit, so nearly every answer was cut off
+          # before its EOS. At 768, 96% fit; the rest are skipped (DROP_TRUNCATED).
+          # Prefetching freed the RAM this needs (training ran flat at ~8 GB at 256).
+          BLOCK_SIZE: '768'
+          DROP_TRUNCATED: '1'
           MAX_BYTES: '26214400'
           # Loss on answers only (prompt tokens masked), and the tied embedding/LM-head
           # matrix frozen: both cut drift away from the base model's knowledge, and
@@ -274,14 +276,10 @@ jobs:
           FISHER_THRESHOLD: '5e-4'
           FISHER_TOP_K_RATIO: '0.08'
           USE_LIGHT_DATASETS: '0'
-          # Stream at most 1 heavy dataset (fineweb-edu / OpenMathInstruct-2) at a
-          # time; their multi-GB Parquet row-groups were filling the 16GB runner.
-          # Which heavy dataset is active rotates per run, so both are still trained on.
+          # Datasets marked "heavy" (multi-GB Parquet row-groups) stream at most one at a
+          # time. The v1.2.0 mix has none; kept as a guard for future additions.
           MAX_HEAVY_CONCURRENT: '1'
-          # fineweb-edu's huge Parquet row-groups blow the 16GB runner even alone
-          # (runs that rotated to it trained only 2-3 steps before the guard fired,
-          # vs ~50 for OpenMathInstruct-2). Drop it here; re-enable on a bigger runner.
-          EXCLUDE_DATASETS: 'HuggingFaceFW/fineweb-edu'
+          EXCLUDE_DATASETS: ''
           GC_EVERY_STEPS: '2'
           # Collect freed Arrow row-groups every few micro-steps so streaming memory
           # can't creep to the guard before the first optimizer step runs any gc.

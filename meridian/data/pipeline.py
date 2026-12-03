@@ -26,6 +26,7 @@ import gc
 import itertools
 import os
 import random
+import re
 import time
 from typing import Iterator, Optional
 
@@ -35,6 +36,35 @@ import torch
 # don't require the heavy dep just to import this module.
 
 
+_THINK_RE = re.compile(r"<think>.*?</think>\s*", re.S)
+
+
+def _first_exchange(messages) -> tuple[str, str]:
+    """Return ``(user, assistant)`` text of the first exchange in a chat-format row.
+
+    Only single-exchange text is used: later turns depend on context the
+    Instruction/Response format can't carry. Reasoning blocks (``<think>...</think>``)
+    are stripped, and rows whose first answer calls tools are skipped (empty strings).
+    """
+    if not isinstance(messages, list):
+        return "", ""
+    user = ""
+    for msg in messages:
+        if not isinstance(msg, dict):
+            return "", ""
+        role = msg.get("role")
+        if role == "user" and not user:
+            user = (msg.get("content") or "").strip()
+        elif role == "assistant" and user:
+            if msg.get("tool_calls") or msg.get("function_calls"):
+                return "", ""
+            answer = _THINK_RE.sub("", msg.get("content") or "").strip()
+            return user, answer
+        elif role == "tool":
+            return "", ""
+    return "", ""
+
+
 class FinanceDataPipeline:
     """Streaming data pipeline with finance-focused curriculum mixing.
 
@@ -42,497 +72,122 @@ class FinanceDataPipeline:
     mixing ratios. Supports skip-ahead for continual training resume.
     """
 
-    # Dataset configurations: (name, config, text_field, weight)
+    # Dataset mix (v1.2.0, chosen 2026-12 from what the Hub offers; see
+    # docs/training_pipeline.md#datasets for the selection and the measurements behind it).
+    # Keys: name/config/split for load_dataset; instruction_field + text_field for
+    # prompt/answer columns, or messages_field for chat-format rows (first user turn ->
+    # first assistant turn, <think> blocks stripped, tool-call rows skipped);
+    # label_field/label_map/prompt_template for classification sets; weight = share of
+    # sampled examples (renormalised over the datasets that load).
     DATASETS = [
+        # Finance instruction tuning: 518k rows, Apache-2.0 (2025). A curated superset of
+        # Sujet-Finance-Instruct, BAAI IndustryInstruction Finance-Economics, financial
+        # NER/XBRL tagging, sentiment and finance QA. Median answer ~450 tokens; 96% of
+        # rows fit a 768-token block.
         {
-            "name": "gbharti/finance-alpaca",
+            "name": "Josephgflowers/Finance-Instruct-500k",
             "config": None,
             "split": "train",
-            "text_field": "output",  # Financial instructions
-            "instruction_field": "instruction",
-            "weight": 0.26,
+            "instruction_field": "user",
+            "text_field": "assistant",
+            "weight": 0.55,
         },
+        # General instruction following + math, written for sub-1B models (SmolLM3's SFT
+        # mix, HuggingFaceTB, Jul 2025, Apache-2.0). Replaces alpaca-cleaned (2023) and
+        # OpenMathInstruct-2, whose multi-GB row-groups dominated runner RAM. 82% fit 768.
         {
-            "name": "nvidia/OpenMathInstruct-2",
-            "config": None,
-            "split": "train_1M",
-            "text_field": "generated_solution",
-            "instruction_field": "problem",
-            "weight": 0.15,
-            # "heavy": multi-GB Parquet row-groups. Only a capped number of heavy
-            # datasets stream concurrently (see MAX_HEAVY_CONCURRENT) to bound RAM.
-            "heavy": True,
+            "name": "HuggingFaceTB/smoltalk2",
+            "config": "SFT",
+            "split": "smoltalk_smollm3_smol_magpie_ultra_no_think",
+            "messages_field": "messages",
+            "weight": 0.25,
         },
-        {
-            "name": "HuggingFaceFW/fineweb-edu",
-            "config": "default",
-            "split": "train",
-            "text_field": "text",
-            "instruction_field": None,
-            "weight": 0.12,
-            "heavy": True,
-        },
+        # Human-labelled finance classification (2024, FinanceMTEB). Nothing newer offers
+        # labelled tasks like these, and their one-word answers teach the model to answer
+        # concisely and stop. Labels come from each set's `label_text` column: the
+        # integer `label` codes differ per set (FinSent's 0 is "neutral", FiQA's 1 is
+        # "positive"), and a shared {0: negative, 1: neutral, 2: positive} map had
+        # scrambled them before v1.2.0. FinanceMTEB's FinQA/TAT-QA/AlphaFin/FinTruthQA/
+        # TradeTheEvent configs are retrieval qrels (query-id, corpus-id, score) with no
+        # text, and the Chinese sets had empty or noisy labels, so they are not used.
         {
             "name": "FinanceMTEB/financial_phrasebank",
             "config": None,
             "split": "train",
             "text_field": "text",
-            "instruction_field": None,
-            "label_field": "label",
-            "label_map": {0: "negative", 1: "neutral", 2: "positive"},
+            "label_field": "label_text",
             "prompt_template": "Classify the sentiment (negative/neutral/positive) of the following financial sentence.\n\nSentence:\n{text}",
-            "weight": 0.010,
+            "weight": 0.03,
         },
         {
             "name": "FinanceMTEB/FinSent",
             "config": None,
             "split": "train",
             "text_field": "text",
-            "instruction_field": None,
-            "label_field": "label",
-            "label_map": {0: "negative", 1: "neutral", 2: "positive"},
+            "label_field": "label_text",
             "prompt_template": "Classify the sentiment (negative/neutral/positive) of the following sentence.\n\nSentence:\n{text}",
-            "weight": 0.010,
-        },
-        {
-            "name": "FinanceMTEB/OpenFinDataSentiment",
-            "config": None,
-            "split": "train",
-            "text_field": "text",
-            "instruction_field": None,
-            "label_field": "label",
-            "label_map": {0: "negative", 1: "neutral", 2: "positive"},
-            "prompt_template": "Classify the sentiment (negative/neutral/positive) of the following financial text.\n\nText:\n{text}",
-            "weight": 0.010,
+            "weight": 0.025,
         },
         {
             "name": "FinanceMTEB/FiQA_ABSA",
             "config": None,
             "split": "train",
             "text_field": "text",
-            "instruction_field": None,
-            "label_field": "label",
-            "label_map": {0: "negative", 1: "neutral", 2: "positive"},
-            "prompt_template": "Classify the sentiment (negative/neutral/positive) expressed in the following finance-related text.\n\nText:\n{text}",
-            "weight": 0.010,
+            "label_field": "label_text",
+            "prompt_template": "Is the sentiment of the following finance-related text negative or positive?\n\nText:\n{text}",
+            "weight": 0.025,
         },
         {
             "name": "FinanceMTEB/SemEva2017_Headline",
             "config": None,
             "split": "train",
-            "text_field": "text",
-            "instruction_field": None,
-            "label_field": "label",
-            "label_map": {0: "negative", 1: "neutral", 2: "positive"},
+            "text_field": "sentence",
+            "label_field": "label_text",
             "prompt_template": "Classify the sentiment (negative/neutral/positive) of the following headline.\n\nHeadline:\n{text}",
-            "weight": 0.010,
+            "weight": 0.02,
         },
         {
             "name": "FinanceMTEB/ESG",
             "config": None,
             "split": "train",
             "text_field": "text",
-            "instruction_field": None,
-            "label_field": "label",
-            "prompt_template": "Given the following text, classify it into the appropriate ESG-related category.\n\nText:\n{text}",
-            "weight": 0.010,
+            "label_field": "label_text",
+            "prompt_template": "Classify the following text as environmental, social, governance, or non-esg.\n\nText:\n{text}",
+            "weight": 0.02,
         },
         {
             "name": "FinanceMTEB/FOMC",
             "config": None,
             "split": "train",
-            "text_field": "text",
-            "instruction_field": None,
-            "weight": 0.008,
-        },
-        {
-            "name": "FinanceMTEB/FinancialFraud",
-            "config": None,
-            "split": "train",
-            "text_field": "text",
-            "instruction_field": None,
-            "label_field": "label",
-            "prompt_template": "Determine whether the following case description indicates potential financial fraud. Answer with a short label.\n\nText:\n{text}",
-            "weight": 0.010,
-        },
-        {
-            "name": "FinanceMTEB/Complaints",
-            "config": None,
-            "split": "test",
-            "text_field": "text",
-            "instruction_field": None,
-            "label_field": "label",
-            "prompt_template": "Classify the product/category for the following financial complaint.\n\nComplaint:\n{text}",
-            "weight": 0.010,
+            "text_field": "sentence",
+            "label_field": "label_text",
+            "prompt_template": "Classify the monetary-policy stance of this FOMC sentence as dovish, hawkish, or neutral.\n\nSentence:\n{text}",
+            "weight": 0.025,
         },
         {
             "name": "FinanceMTEB/FLS",
             "config": None,
             "split": "train",
             "text_field": "text",
-            "instruction_field": None,
-            "weight": 0.008,
-        },
-        {
-            "name": "FinanceMTEB/FinFE",
-            "config": None,
-            "split": "train",
-            "text_field": "text",
-            "instruction_field": None,
-            "weight": 0.008,
-        },
-        {
-            "name": "FinanceMTEB/FinEvaSentiment",
-            "config": None,
-            "split": "train",
-            "text_field": "text",
-            "instruction_field": None,
-            "label_field": "label",
-            "label_map": {0: "negative", 1: "neutral", 2: "positive"},
-            "prompt_template": "Classify the sentiment (negative/neutral/positive) of the following text.\n\nText:\n{text}",
-            "weight": 0.010,
-        },
-        {
-            "name": "FinanceMTEB/FinChinaSentiment",
-            "config": None,
-            "split": "train",
-            "text_field": "text",
-            "instruction_field": None,
-            "label_field": "label",
-            "label_map": {0: "negative", 1: "neutral", 2: "positive"},
-            "prompt_template": "Classify the sentiment (negative/neutral/positive) of the following text.\n\nText:\n{text}",
-            "weight": 0.008,
-        },
-        {
-            "name": "FinanceMTEB/TradeTheEventNews",
-            "config": None,
-            "split": "train",
-            "text_field": "text",
-            "instruction_field": None,
-            "weight": 0.008,
-        },
-        {
-            "name": "FinanceMTEB/TradeTheEventEncyclopedia",
-            "config": None,
-            "split": "train",
-            "text_field": "text",
-            "instruction_field": None,
-            "weight": 0.008,
-        },
-        {
-            "name": "FinanceMTEB/AlphaFin",
-            "config": None,
-            "split": "train",
-            "text_field": "text",
-            "instruction_field": None,
-            "weight": 0.008,
-        },
-        {
-            "name": "FinanceMTEB/FinTruthQA",
-            "config": None,
-            "split": "train",
-            "text_field": "answer",
-            "instruction_field": "question",
-            "weight": 0.010,
-        },
-        {
-            "name": "FinanceMTEB/FinQA",
-            "config": None,
-            "split": "train",
-            "text_field": "answer",
-            "instruction_field": "question",
-            "weight": 0.010,
-        },
-        {
-            "name": "FinanceMTEB/TATQA",
-            "config": None,
-            "split": "train",
-            "text_field": "answer",
-            "instruction_field": "question",
-            "weight": 0.010,
-        },
-        {
-            "name": "FinanceMTEB/synthetic_pii_finance_en",
-            "config": None,
-            "split": "test",
-            "text_field": "text",
-            "instruction_field": None,
-            "weight": 0.006,
-        },
-        {
-            "name": "sujet-ai/Sujet-Finance-Instruct-177k",
-            "config": None,
-            "split": "train",
-            "text_field": "answer",
-            "instruction_field": "user_prompt",
-            "weight": 0.18,
-        },
-        {
-            "name": "FinGPT/fingpt-sentiment-train",
-            "config": None,
-            "split": "train",
-            "text_field": "input",
-            "instruction_field": None,
-            "label_field": "output",
-            "label_map": None,
-            "prompt_template": "What is the sentiment of this news? Answer with: negative, neutral, or positive.\n\nNews:\n{text}",
-            "weight": 0.04,
-        },
-        {
-            "name": "nickmuchi/financial-classification",
-            "config": None,
-            "split": "train",
-            "text_field": "text",
-            "instruction_field": None,
-            "label_field": "labels",
-            "label_map": {0: "negative", 1: "neutral", 2: "positive"},
-            "prompt_template": "Classify the sentiment (negative/neutral/positive) of this financial text.\n\nText:\n{text}",
-            "weight": 0.02,
-        },
-        # High-quality general instruction-following — added v6.0.0 for format consistency
-        {
-            "name": "yahma/alpaca-cleaned",
-            "config": None,
-            "split": "train",
-            "text_field": "output",
-            "instruction_field": "instruction",
-            "weight": 0.05,
+            "label_field": "label_text",
+            "label_map": {
+                "specific fls": "specific forward-looking statement",
+                "non-specific fls": "non-specific forward-looking statement",
+                "not-fls": "not a forward-looking statement",
+            },
+            "prompt_template": "Is the following sentence a specific forward-looking statement, a non-specific forward-looking statement, or not a forward-looking statement?\n\nSentence:\n{text}",
+            "weight": 0.015,
         },
     ]
 
     LIGHT_DATASETS = [
         {
-            "name": "gbharti/finance-alpaca",
+            "name": "Josephgflowers/Finance-Instruct-500k",
             "config": None,
             "split": "train",
-            "text_field": "output",
-            "instruction_field": "instruction",
-            "weight": 0.40,
-        },
-        {
-            "name": "yahma/alpaca-cleaned",
-            "config": None,
-            "split": "train",
-            "text_field": "output",
-            "instruction_field": "instruction",
-            "weight": 0.20,
-        },
-        {
-            "name": "FinanceMTEB/financial_phrasebank",
-            "config": None,
-            "split": "train",
-            "text_field": "text",
-            "instruction_field": None,
-            "label_field": "label",
-            "label_map": {0: "negative", 1: "neutral", 2: "positive"},
-            "prompt_template": "Classify the sentiment (negative/neutral/positive) of the following financial sentence.\n\nSentence:\n{text}",
-            "weight": 0.06,
-        },
-        {
-            "name": "FinanceMTEB/FinSent",
-            "config": None,
-            "split": "train",
-            "text_field": "text",
-            "instruction_field": None,
-            "label_field": "label",
-            "label_map": {0: "negative", 1: "neutral", 2: "positive"},
-            "prompt_template": "Classify the sentiment (negative/neutral/positive) of the following sentence.\n\nSentence:\n{text}",
-            "weight": 0.06,
-        },
-        {
-            "name": "FinanceMTEB/OpenFinDataSentiment",
-            "config": None,
-            "split": "train",
-            "text_field": "text",
-            "instruction_field": None,
-            "label_field": "label",
-            "label_map": {0: "negative", 1: "neutral", 2: "positive"},
-            "prompt_template": "Classify the sentiment (negative/neutral/positive) of the following financial text.\n\nText:\n{text}",
-            "weight": 0.06,
-        },
-        {
-            "name": "FinanceMTEB/FiQA_ABSA",
-            "config": None,
-            "split": "train",
-            "text_field": "text",
-            "instruction_field": None,
-            "label_field": "label",
-            "label_map": {0: "negative", 1: "neutral", 2: "positive"},
-            "prompt_template": "Classify the sentiment (negative/neutral/positive) expressed in the following finance-related text.\n\nText:\n{text}",
-            "weight": 0.05,
-        },
-        {
-            "name": "FinanceMTEB/SemEva2017_Headline",
-            "config": None,
-            "split": "train",
-            "text_field": "text",
-            "instruction_field": None,
-            "label_field": "label",
-            "label_map": {0: "negative", 1: "neutral", 2: "positive"},
-            "prompt_template": "Classify the sentiment (negative/neutral/positive) of the following headline.\n\nHeadline:\n{text}",
-            "weight": 0.05,
-        },
-        {
-            "name": "FinanceMTEB/FinancialFraud",
-            "config": None,
-            "split": "train",
-            "text_field": "text",
-            "instruction_field": None,
-            "label_field": "label",
-            "prompt_template": "Determine whether the following case description indicates potential financial fraud. Answer with a short label.\n\nText:\n{text}",
-            "weight": 0.05,
-        },
-        {
-            "name": "FinanceMTEB/Complaints",
-            "config": None,
-            "split": "test",
-            "text_field": "text",
-            "instruction_field": None,
-            "label_field": "label",
-            "prompt_template": "Classify the product/category for the following financial complaint.\n\nComplaint:\n{text}",
-            "weight": 0.05,
-        },
-        {
-            "name": "FinanceMTEB/FOMC",
-            "config": None,
-            "split": "train",
-            "text_field": "text",
-            "instruction_field": None,
-            "weight": 0.04,
-        },
-        {
-            "name": "FinanceMTEB/ESG",
-            "config": None,
-            "split": "train",
-            "text_field": "text",
-            "instruction_field": None,
-            "label_field": "label",
-            "prompt_template": "Given the following text, classify it into the appropriate ESG-related category.\n\nText:\n{text}",
-            "weight": 0.04,
-        },
-        {
-            "name": "FinanceMTEB/FLS",
-            "config": None,
-            "split": "train",
-            "text_field": "text",
-            "instruction_field": None,
-            "weight": 0.04,
-        },
-        {
-            "name": "FinanceMTEB/FinFE",
-            "config": None,
-            "split": "train",
-            "text_field": "text",
-            "instruction_field": None,
-            "weight": 0.04,
-        },
-        {
-            "name": "FinanceMTEB/FinEvaSentiment",
-            "config": None,
-            "split": "train",
-            "text_field": "text",
-            "instruction_field": None,
-            "label_field": "label",
-            "label_map": {0: "negative", 1: "neutral", 2: "positive"},
-            "prompt_template": "Classify the sentiment (negative/neutral/positive) of the following text.\n\nText:\n{text}",
-            "weight": 0.05,
-        },
-        {
-            "name": "FinanceMTEB/FinChinaSentiment",
-            "config": None,
-            "split": "train",
-            "text_field": "text",
-            "instruction_field": None,
-            "label_field": "label",
-            "label_map": {0: "negative", 1: "neutral", 2: "positive"},
-            "prompt_template": "Classify the sentiment (negative/neutral/positive) of the following text.\n\nText:\n{text}",
-            "weight": 0.04,
-        },
-        {
-            "name": "FinanceMTEB/TradeTheEventNews",
-            "config": None,
-            "split": "train",
-            "text_field": "text",
-            "instruction_field": None,
-            "weight": 0.03,
-        },
-        {
-            "name": "FinanceMTEB/TradeTheEventEncyclopedia",
-            "config": None,
-            "split": "train",
-            "text_field": "text",
-            "instruction_field": None,
-            "weight": 0.03,
-        },
-        {
-            "name": "FinanceMTEB/AlphaFin",
-            "config": None,
-            "split": "train",
-            "text_field": "text",
-            "instruction_field": None,
-            "weight": 0.03,
-        },
-        {
-            "name": "FinanceMTEB/FinTruthQA",
-            "config": None,
-            "split": "train",
-            "text_field": "answer",
-            "instruction_field": "question",
-            "weight": 0.04,
-        },
-        {
-            "name": "FinanceMTEB/FinQA",
-            "config": None,
-            "split": "train",
-            "text_field": "answer",
-            "instruction_field": "question",
-            "weight": 0.04,
-        },
-        {
-            "name": "FinanceMTEB/TATQA",
-            "config": None,
-            "split": "train",
-            "text_field": "answer",
-            "instruction_field": "question",
-            "weight": 0.04,
-        },
-        {
-            "name": "FinanceMTEB/synthetic_pii_finance_en",
-            "config": None,
-            "split": "test",
-            "text_field": "text",
-            "instruction_field": None,
-            "weight": 0.02,
-        },
-        {
-            "name": "sujet-ai/Sujet-Finance-Instruct-177k",
-            "config": None,
-            "split": "train",
-            "text_field": "answer",
-            "instruction_field": "user_prompt",
-            "weight": 0.12,
-        },
-        {
-            "name": "FinGPT/fingpt-sentiment-train",
-            "config": None,
-            "split": "train",
-            "text_field": "input",
-            "instruction_field": None,
-            "label_field": "output",
-            "label_map": None,
-            "prompt_template": "What is the sentiment of this news? Answer with: negative, neutral, or positive.\n\nNews:\n{text}",
-            "weight": 0.04,
-        },
-        {
-            "name": "nickmuchi/financial-classification",
-            "config": None,
-            "split": "train",
-            "text_field": "text",
-            "instruction_field": None,
-            "label_field": "labels",
-            "label_map": {0: "negative", 1: "neutral", 2: "positive"},
-            "prompt_template": "Classify the sentiment (negative/neutral/positive) of this financial text.\n\nText:\n{text}",
-            "weight": 0.02,
+            "instruction_field": "user",
+            "text_field": "assistant",
+            "weight": 1.0,
         },
     ]
 
@@ -567,6 +222,8 @@ class FinanceDataPipeline:
         # on the "### Instruction:" header and the question text spends gradient on
         # memorising prompts, which is pure drift away from the base model's knowledge.
         self.loss_on_prompt = os.getenv("LOSS_ON_PROMPT", "0") == "1"
+        # Skip instruction examples that don't fit block_size instead of truncating them.
+        self.drop_truncated = os.getenv("DROP_TRUNCATED", "1") == "1"
         self.datasets = (
             self.LIGHT_DATASETS if int(os.getenv("USE_LIGHT_DATASETS", "0")) == 1 else self.DATASETS
         )
@@ -622,6 +279,14 @@ class FinanceDataPipeline:
         the answer only. Plain-text datasets yield ``("", text + eos)``: every token is
         trained on. An empty completion means the item has nothing to learn from.
         """
+        eos = self.tokenizer.eos_token or ""
+
+        if ds_config.get("messages_field"):
+            user, answer = _first_exchange(item.get(ds_config["messages_field"]))
+            if not user or not answer:
+                return "", ""
+            return f"### Instruction:\n{user}\n\n### Response:\n", f"{answer}{eos}"
+
         instruction = ""
         if ds_config.get("instruction_field") and ds_config["instruction_field"] in item:
             instruction = item[ds_config["instruction_field"]]
@@ -637,10 +302,8 @@ class FinanceDataPipeline:
         label_value = None
         if label_field and label_field in item:
             label_value = item[label_field]
-            if label_map and isinstance(label_value, int) and label_value in label_map:
+            if label_map and isinstance(label_value, (int, str)) and label_value in label_map:
                 label_value = label_map[label_value]
-
-        eos = self.tokenizer.eos_token or ""
 
         if prompt_template and text:
             instr = prompt_template.format(text=text)
@@ -666,8 +329,18 @@ class FinanceDataPipeline:
         model would never learn to stop. Returns ``None`` if no token is supervised.
         """
         tok = self.tokenizer
+        if prompt and self.drop_truncated and len(prompt) + len(completion) > self.block_size * 8:
+            return None  # certainly too long; skip before paying for tokenization
         prompt_ids = tok(prompt, add_special_tokens=False)["input_ids"] if prompt else []
         completion_ids = tok(completion, add_special_tokens=False)["input_ids"]
+        if (
+            prompt
+            and self.drop_truncated
+            and len(prompt_ids) + len(completion_ids) > self.block_size
+        ):
+            # A cut-off answer has no EOS, so it teaches the model never to stop. Plain
+            # text (no prompt) is still truncated: there is no answer to finish.
+            return None
         ids = (prompt_ids + completion_ids)[: self.block_size]
         n_prompt = min(len(prompt_ids), len(ids))
         if not ids:

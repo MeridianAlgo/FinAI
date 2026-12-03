@@ -10,7 +10,7 @@
 
 Meridian.AI is a finance-specialized language model that trains itself every hour on free
 GitHub Actions runners. It continually fine-tunes **Qwen3-0.6B-Base** on a weighted mix of
-25 finance, math and instruction datasets, and uses **Elastic Weight Consolidation (EWC)**
+a curated mix of finance, math and instruction datasets, and uses **Elastic Weight Consolidation (EWC)**
 to keep what the base model already knows. The trained model runs locally on a
 **Snapdragon X Hexagon NPU** ([docs/npu.md](docs/npu.md)).
 
@@ -138,7 +138,7 @@ Every hour (GitHub Actions, ubuntu-latest: 4 vCPU EPYC, 16 GB RAM)
 ├── train.py
 │     • Resume the checkpoint — or, if it came from a different BASE_MODEL,
 │       retire it and start from the new base
-│     • Stream 25 datasets (sampled by weight), format as Instruction/Response
+│     • Stream 9 datasets (sampled by weight), format as Instruction/Response
 │     • Adafactor, fp32, effective batch 8, answer-only loss, embeddings frozen
 │     • EWC penalty anchors the top-8% most important weights from previous runs
 │     • Stop at 60 min (clean, at a step boundary) → compute Fisher → save
@@ -172,7 +172,7 @@ Everything is an environment variable; CI values live in
 | `MAX_STEPS` | `200` | Upper bound on optimizer steps per run |
 | `BATCH_SIZE` × `GRAD_ACCUM` | `1` × `8` | Effective batch 8 |
 | `LEARNING_RATE` | `3e-5` | Peak LR (per-run warmup + cosine) |
-| `BLOCK_SIZE` | `256` | Max tokens per example |
+| `BLOCK_SIZE` | `768` | Max tokens per example (longer instruction examples are skipped) |
 | `LOSS_ON_PROMPT` | `0` | `1` = also train on instruction text |
 | `FREEZE_EMBEDDINGS` | `1` | Freeze the tied embedding / LM-head matrix |
 | `USE_EWC` / `EWC_LAMBDA` | `1` / `200` | EWC on/off and strength |
@@ -203,7 +203,7 @@ checkpoint has trained.
 FinAI/
 ├── train.py                     # Entry point: resume / base switch, data, train, save
 ├── meridian/
-│   ├── data/pipeline.py         # Streaming 25-dataset curriculum, labels, collate
+│   ├── data/pipeline.py         # Streaming dataset mix, labels, collate
 │   ├── data/corpus.py           # Pre-tokenized corpus builder (from-scratch track)
 │   ├── training/trainer.py      # Adafactor/AdamW loop, RAM guards, time budget, Comet
 │   ├── training/ewc.py          # Elastic Weight Consolidation (top-k Fisher)

@@ -10,11 +10,13 @@ tags:
 - ewc
 base_model: Qwen/Qwen3-0.6B-Base
 datasets:
-- gbharti/finance-alpaca
-- sujet-ai/Sujet-Finance-Instruct-177k
-- nvidia/OpenMathInstruct-2
-- HuggingFaceFW/fineweb-edu
-- yahma/alpaca-cleaned
+- Josephgflowers/Finance-Instruct-500k
+- HuggingFaceTB/smoltalk2
+- FinanceMTEB/FOMC
+- FinanceMTEB/FinSent
+- FinanceMTEB/financial_phrasebank
+- FinanceMTEB/FiQA_ABSA
+- FinanceMTEB/ESG
 library_name: transformers
 pipeline_tag: text-generation
 ---
@@ -22,7 +24,7 @@ pipeline_tag: text-generation
 # Meridian.AI — Continual-Learning Finance LLM
 
 Meridian.AI is a finance-specialized language model that continuously fine-tunes
-**Qwen3-0.6B-Base** every hour on 25 finance, math and instruction datasets, using
+**Qwen3-0.6B-Base** every hour on a curated mix of finance, math and instruction datasets, using
 **Elastic Weight Consolidation (EWC)** to limit forgetting across training sessions. The
 pipeline runs unattended on free GitHub Actions CPU runners. The model also runs locally
 on Snapdragon X NPUs ([guide](https://github.com/MeridianAlgo/FinAI/blob/main/docs/npu.md)).
@@ -84,19 +86,23 @@ Inputs are formatted with the `### Instruction: / ### Response:` template used d
 | Base model | Qwen3-0.6B-Base |
 | Architecture | Qwen3ForCausalLM (28 layers, hidden 1,024, GQA 16/8) |
 | Parameters | 596M (440M trained; tied embeddings frozen) |
-| Context window | 32,768 tokens (trained at 256) |
+| Context window | 32,768 tokens (trained at 768) |
 | Training dtype | float32 |
 | Objective | Causal LM loss on answers only (prompts masked) + EWC |
 | Continual learning | Elastic Weight Consolidation (top-8% diagonal Fisher, λ=200) |
 
 ## Training data
 
-A weighted streaming mix of 25+ finance and instruction datasets, including
-`gbharti/finance-alpaca`, `sujet-ai/Sujet-Finance-Instruct-177k`,
-`nvidia/OpenMathInstruct-2`, `yahma/alpaca-cleaned`, and the FinanceMTEB suite
-(`HuggingFaceFW/fineweb-edu` is in the curriculum but currently excluded on CI for memory). See the
-[repository README](https://github.com/MeridianAlgo/FinAI#dataset-curriculum) for the full
-curriculum and weights.
+A weighted streaming mix (since v1.2.0):
+
+| Dataset | Share |
+|:---|---:|
+| `Josephgflowers/Finance-Instruct-500k` (finance instructions, QA, NER, sentiment) | 57% |
+| `HuggingFaceTB/smoltalk2` smol-magpie-ultra (general instructions + math) | 26% |
+| FinanceMTEB: FOMC, FinSent, financial_phrasebank, FiQA_ABSA, SemEval-2017, ESG, FLS | 17% |
+
+See [training_pipeline.md](https://github.com/MeridianAlgo/FinAI/blob/main/docs/training_pipeline.md#4-data-meridiandatapipelinepy)
+for why these were chosen over newer finance releases.
 
 ## Limitations & disclaimer
 

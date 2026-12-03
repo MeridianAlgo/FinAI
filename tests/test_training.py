@@ -281,3 +281,81 @@ class TestPrefetch:
         assert closed == ["a"]  # stream closed before training starts
         assert sum(1 for _ in dl) == 37
         assert sum(1 for _ in dl) == 37  # replayable (Fisher fallback)
+
+
+class TestChatFormatAndTruncation:
+    def _pipe(self, block=64):
+        from meridian.data.pipeline import FinanceDataPipeline
+
+        return FinanceDataPipeline(_ToyTokenizer(), block_size=block, max_bytes_per_run=10**9)
+
+    def test_first_exchange_strips_think_and_later_turns(self):
+        pipe = self._pipe()
+        cfg = {"name": "x", "messages_field": "messages"}
+        item = {
+            "messages": [
+                {"role": "system", "content": ""},
+                {"role": "user", "content": "What is beta?"},
+                {"role": "assistant", "content": "<think>\nlong musing\n</think>\nMarket risk."},
+                {"role": "user", "content": "And alpha?"},
+                {"role": "assistant", "content": "Excess return."},
+            ]
+        }
+        prompt, completion = pipe._format_parts(item, cfg)
+        assert prompt == "### Instruction:\nWhat is beta?\n\n### Response:\n"
+        assert completion.startswith("Market risk.") and "musing" not in completion
+        assert "alpha" not in prompt + completion
+
+    def test_tool_call_rows_are_skipped(self):
+        pipe = self._pipe()
+        cfg = {"name": "x", "messages_field": "messages"}
+        item = {
+            "messages": [
+                {"role": "user", "content": "Price of AAPL?"},
+                {"role": "assistant", "content": "", "tool_calls": [{"name": "quote"}]},
+                {"role": "tool", "content": "190"},
+                {"role": "assistant", "content": "190"},
+            ]
+        }
+        assert pipe._format_parts(item, cfg) == ("", "")
+
+    def test_answers_that_do_not_fit_are_dropped_not_truncated(self, monkeypatch):
+        monkeypatch.setenv("DROP_TRUNCATED", "1")
+        pipe = self._pipe(block=16)
+        assert pipe.encode_example("### Instruction:\nq\n\n### Response:\n", "a " * 4) is not None
+        assert pipe.encode_example("### Instruction:\nq\n\n### Response:\n", "a " * 40) is None
+        # Plain text has no answer to finish, so it is still truncated to the block.
+        ex = pipe.encode_example("", "word " * 40)
+        assert ex is not None and len(ex["input_ids"]) == 16
+
+    def test_drop_truncated_can_be_disabled(self, monkeypatch):
+        monkeypatch.setenv("DROP_TRUNCATED", "0")
+        pipe = self._pipe(block=16)
+        ex = pipe.encode_example("### Instruction:\nq\n\n### Response:\n", "a " * 40)
+        assert ex is not None and len(ex["input_ids"]) == 16
+
+
+class TestDatasetConfigs:
+    def test_classification_sets_use_label_text(self):
+        """Integer label codes differ per FinanceMTEB set; only label_text is reliable."""
+        from meridian.data.pipeline import FinanceDataPipeline
+
+        for d in FinanceDataPipeline.DATASETS:
+            if d.get("prompt_template"):
+                assert d["label_field"] == "label_text", d["name"]
+
+    def test_string_label_map_is_applied(self):
+        from meridian.data.pipeline import FinanceDataPipeline
+
+        pipe = FinanceDataPipeline(_ToyTokenizer(), block_size=64)
+        cfg = {
+            "name": "x",
+            "text_field": "text",
+            "label_field": "label_text",
+            "label_map": {"not-fls": "not a forward-looking statement"},
+            "prompt_template": "Classify:\n{text}",
+        }
+        _, completion = pipe._format_parts(
+            {"text": "Revenue was $5m.", "label_text": "not-fls"}, cfg
+        )
+        assert completion.startswith("not a forward-looking statement")

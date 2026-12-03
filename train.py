@@ -305,7 +305,7 @@ def main():
         tokenizer.pad_token_id = tokenizer.eos_token_id
 
     # 6. Data pipeline + training configuration
-    block_size = int(os.getenv("BLOCK_SIZE", "256"))
+    block_size = int(os.getenv("BLOCK_SIZE", "768"))
     batch_size = int(os.getenv("BATCH_SIZE", "1"))
     max_bytes = int(os.getenv("MAX_BYTES", str(15 * 1024 * 1024)))
     max_steps = int(os.getenv("MAX_STEPS", "50"))

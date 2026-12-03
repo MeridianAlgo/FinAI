@@ -48,24 +48,52 @@ weights stay in the repo's git history.
   unchanged, but backward skips its weight gradient. That saves ~0.6 GB of fp32 gradients
   plus a vocab-sized GEMM per step, and pins the token geometry the base learned.
 - **No KV cache** while training (`use_cache=False`); gradient checkpointing is off by
-  default (`GRADIENT_CHECKPOINTING=0`): at block 256 it saves little memory and roughly
+  default (`GRADIENT_CHECKPOINTING=0`): at batch 1 it saves little memory and roughly
   doubles backward time on CPU.
 
 ### 4. Data (`meridian/data/pipeline.py`)
 
-25 HuggingFace datasets are streamed, never downloaded in full. Each example is drawn from a
+9 HuggingFace datasets are streamed, never downloaded in full. Each example is drawn from a
 dataset chosen at random **in proportion to its weight** (renormalised over the datasets
 that loaded; seeded per run):
 
-| Dataset | Weight | Content |
-|:---|---:|:---|
-| `gbharti/finance-alpaca` | 26% | Finance Q&A |
-| `sujet-ai/Sujet-Finance-Instruct-177k` | 18% | Finance instructions |
-| `nvidia/OpenMathInstruct-2` | 15% | Math reasoning (heavy; see below) |
-| `HuggingFaceFW/fineweb-edu` | 12% | General text (**excluded on CI**: row-groups too large for 16 GB) |
-| `yahma/alpaca-cleaned` | 5% | General instructions |
-| `FinGPT/fingpt-sentiment-train` | 4% | News sentiment |
-| FinanceMTEB suite + others | ~20% | Sentiment, ESG, FOMC, FinQA, TAT-QA, fraud, FLS, … |
+| Dataset | Share | Released | Content |
+|:---|---:|:---|:---|
+| [`Josephgflowers/Finance-Instruct-500k`](https://huggingface.co/datasets/Josephgflowers/Finance-Instruct-500k) | 57% | 2025 | Finance instructions, QA, NER/XBRL tagging, sentiment (518k rows, Apache-2.0) |
+| [`HuggingFaceTB/smoltalk2`](https://huggingface.co/datasets/HuggingFaceTB/smoltalk2) `SFT/smol_magpie_ultra_no_think` | 26% | 2025 | General instruction following + math, written for sub-1B models (Apache-2.0) |
+| FinanceMTEB: FOMC, FinSent, financial_phrasebank, FiQA_ABSA, SemEval-2017 headlines, ESG, FLS | 17% | 2024 | Human-labelled finance classification: sentiment, Fed stance, ESG, forward-looking statements |
+
+Measured on 800 streamed examples: shares 57 / 27 / 16%, mean 317 tokens, every example
+EOS-terminated.
+
+#### Why these (v1.2.0, December 2026)
+
+The mix was re-chosen from the Hub's 2025–26 finance releases, by measuring each candidate
+on a few hundred shuffled rows: answer length in Qwen3 tokens, conversation structure,
+licence. A 0.6B model trained on a CPU runner needs short, self-contained answers:
+
+| Candidate | Why not |
+|:---|:---|
+| `ianncity/GLM-5.2-Finance-80000x` (2026), `Jackrong/financial-economics-reasoning` (2025) | Median answer ~1,300–1,400 tokens even with `<think>` stripped: 0–5% fit 768 tokens |
+| `nvidia/Nemotron-SpecializedDomains-Finance-v1` (2026), `nvidia/Nemotron-SFT-Finance-Document-Grounded-Reasoning-v1` (2026) | Prompts are whole 10-K/10-Q excerpts (~20k tokens) |
+| `nvidia/Nemotron-SFT-Agentic-Finance-v1` (2026) | Answers state specific filing figures the model obtained with tools; without the tools, training on them teaches confident made-up numbers |
+| `nvidia/FinHeadlineMix` (2026) | Headlines only, no labels |
+| `neoyipeng/natural_reasoning_finance` (2025) | Reference answers are mostly meta ("The correct answer involves…") |
+| `TheFinAI/Fino1_*` (2025) | Gated |
+
+Replaced from the v1.1 mix: `gbharti/finance-alpaca` (2023), `sujet-ai/Sujet-Finance-Instruct-177k`
+(2024; now included inside Finance-Instruct-500k), `yahma/alpaca-cleaned` (2023),
+`nvidia/OpenMathInstruct-2` (2024; its multi-GB Parquet row-groups dominated runner RAM),
+`HuggingFaceFW/fineweb-edu` (excluded on CI anyway), `FinGPT/fingpt-sentiment-train` (2023),
+`nickmuchi/financial-classification` (2022).
+
+> **FinanceMTEB bugs fixed in v1.2.0.** 12 of the 19 FinanceMTEB entries had never produced a
+> single example. Some read a `text` column that is called `sentence`. FinQA, TAT-QA,
+> AlphaFin, FinTruthQA and TradeTheEvent are retrieval qrels (`query-id, corpus-id, score`)
+> with no text. Of those that did train, a shared `{0: negative, 1: neutral, 2: positive}`
+> map scrambled labels where the codes differ: FinSent's `0` is *neutral* and FiQA's `1` is
+> *positive*. ESG answered `3`, and FLS trained as unlabelled text. All 7 kept sets now read
+> their `label_text` column.
 
 Every item becomes a `(prompt, completion)` pair:
 
@@ -87,7 +115,13 @@ v1.1.0:
   so the model never learned to stop. Masks are now built from sequence lengths.
 
 Templated classification items with no label are dropped (they used to teach the model to
-answer with nothing). Items whose prompt fills the whole block are dropped too.
+answer with nothing). Instruction examples longer than `BLOCK_SIZE` are **dropped, not
+truncated** (`DROP_TRUNCATED=1`): a cut-off answer has no EOS, so it would teach the model
+never to stop. Plain-text items are still truncated.
+
+Chat-format datasets (`messages_field`) use the first user turn and the first assistant
+reply. `<think>…</think>` blocks are stripped, and rows whose reply calls tools are
+skipped.
 
 > **Mix bug fixed in v1.1.0.** The old round-robin gave each dataset `max(1, int(weight*10))`
 > slots, so ~20 classification sets at weight 0.01 got a slot each, the same as datasets
@@ -97,8 +131,8 @@ answer with nothing). Items whose prompt fills the whole block are dropped too.
 
 Each run shuffles with a seed derived from the cursor (`processed_items % 100000`), so
 consecutive runs see different samples without paying for `dataset.skip(N)`. Intake is
-capped at `MAX_BYTES` per run. At most `MAX_HEAVY_CONCURRENT` heavy datasets stream at
-once, rotated per run, because their multi-GB Parquet row-groups dominated RAM.
+capped at `MAX_BYTES` per run. Datasets marked `heavy` (multi-GB Parquet row-groups) stream
+at most `MAX_HEAVY_CONCURRENT` at a time. The v1.2.0 mix has none.
 
 ### 5. Train (`meridian/training/trainer.py`)
 
@@ -202,7 +236,8 @@ CI values are in `train.yml`; defaults apply when unset.
 | `GRAD_ACCUM` | `8` | `8` | Micro-steps per optimizer step |
 | `LEARNING_RATE` | `3e-5` | `3e-5` | Peak LR |
 | `TOTAL_STEPS` | `100000` | same | Recorded for reference |
-| `BLOCK_SIZE` | `256` | `256` | Max tokens per example |
+| `BLOCK_SIZE` | `768` | `768` | Max tokens per example |
+| `DROP_TRUNCATED` | `1` | `1` | Skip instruction examples longer than the block instead of truncating |
 | `OPTIMIZER` | `adamw` | `adafactor` | `adafactor` or `adamw` |
 | `GRADIENT_CHECKPOINTING` | `0` | `0` | Recompute activations in backward |
 | `SAVE_STEPS` / `LOG_STEPS` | `50` / `5` | – | Mid-run save / console log cadence |
@@ -216,7 +251,7 @@ CI values are in `train.yml`; defaults apply when unset.
 | `MAX_BYTES` | 15 MB | 25 MB | Text intake per run |
 | `SHUFFLE_BUFFER` | `128` | `128` | Streaming shuffle look-ahead, per dataset |
 | `MAX_HEAVY_CONCURRENT` | `1` | `1` | Heavy datasets streamed at once (0 = no cap) |
-| `EXCLUDE_DATASETS` | – | `HuggingFaceFW/fineweb-edu` | Comma-separated names to skip |
+| `EXCLUDE_DATASETS` | – | – | Comma-separated names to skip |
 | `USE_LIGHT_DATASETS` | `0` | `0` | Small dataset subset (debugging) |
 
 ### EWC
