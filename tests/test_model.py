@@ -1,6 +1,6 @@
 """Smoke tests for the tiny model factory used by the trainer tests.
 
-Real training uses Qwen2.5-0.5B via AutoModelForCausalLM; this only checks that
+Real training fine-tunes Qwen3-0.6B-Base via AutoModelForCausalLM; this only checks that
 build_smoke_model produces a working forward + generate path.
 """
 

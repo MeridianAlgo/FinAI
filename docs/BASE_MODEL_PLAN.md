@@ -5,6 +5,13 @@ Qwen2.5-0.5B.
 
 Status: **Phases 1 and 2 complete.** Phase 3 (dense 25M baseline) is next.
 
+> **Update (v1.1.0, 2026-12-02):** two of this plan's open decisions are now resolved in
+> the production pipeline. **`DTYPE` is `float32`** in `train.yml`, removing the 20x bf16
+> emulation penalty. And rather than retire the fine-tune, its **base moved to
+> Qwen3-0.6B-Base**: a stronger base at the same scale, with answer-only loss, trained EOS,
+> frozen embeddings and effective batch 8. The from-scratch MeridianLM track below is
+> unchanged and still at Phase 3. See the CHANGELOG entry for 1.1.0.
+
 - Phase 1: `docs/benchmarks/2026-08-12-sweep-final.md`
 - Phase 2: `docs/benchmarks/2026-08-12-phase2-corpus.md`
 

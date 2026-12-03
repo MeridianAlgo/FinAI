@@ -1,3 +1,3 @@
-"""Meridian.AI: A 300M Sparse Mixture-of-Experts Finance LLM."""
+"""Meridian.AI: continual-learning finance LLM (Qwen3-0.6B-Base + EWC)."""
 
-__version__ = "6.0.0"
+__version__ = "1.1.0"

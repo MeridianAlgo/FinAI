@@ -44,8 +44,8 @@ def _load_with_retry(build, label, max_attempts=6):
 def main():
     token = os.getenv("HF_TOKEN")
     repo_id = "meridianal/FinAI"
-    base_model_id = "Qwen/Qwen2.5-0.5B"
-    tokenizer_id = os.getenv("TOKENIZER_ID", "Qwen/Qwen2.5-0.5B")
+    base_model_id = os.getenv("BASE_MODEL", "Qwen/Qwen3-0.6B-Base")
+    tokenizer_id = os.getenv("TOKENIZER_ID", base_model_id)
 
     print(f"\n{'=' * 60}")
     print("  MeridianAI Parameter Report")
@@ -62,14 +62,14 @@ def main():
     except Exception as e:
         print(f"Repo creation note: {e}")
 
-    # Load fresh Qwen2.5-0.5B (standard Qwen2 arch, pre-trained on 18T tokens)
+    # Load the fresh base model
     print(f"  Fetching base model {base_model_id}...")
     from transformers import AutoModelForCausalLM
 
     model = _load_with_retry(
         lambda offline: AutoModelForCausalLM.from_pretrained(
             base_model_id,
-            torch_dtype=torch.bfloat16,
+            dtype=torch.float32,
             low_cpu_mem_usage=True,
             token=token,
             local_files_only=offline,
@@ -94,6 +94,11 @@ def main():
     if tokenizer.pad_token_id is None:
         tokenizer.pad_token_id = tokenizer.eos_token_id
     tokenizer.save_pretrained(save_path)
+    # Base-model marker read by train.py to detect base switches.
+    import json
+
+    with open(os.path.join(save_path, "meridian_meta.json"), "w") as f:
+        json.dump({"base_model": base_model_id, "dtype": "float32"}, f)
 
     # Upload
     api = HfApi()

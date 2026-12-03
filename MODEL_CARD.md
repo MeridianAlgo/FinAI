@@ -5,10 +5,10 @@ license: mit
 tags:
 - finance
 - continual-learning
-- qwen2
+- qwen3
 - causal-lm
 - ewc
-base_model: Qwen/Qwen2.5-0.5B
+base_model: Qwen/Qwen3-0.6B-Base
 datasets:
 - gbharti/finance-alpaca
 - sujet-ai/Sujet-Finance-Instruct-177k
@@ -21,20 +21,25 @@ pipeline_tag: text-generation
 
 # Meridian.AI — Continual-Learning Finance LLM
 
-Meridian.AI is a finance-specialized language model that continuously fine-tunes a
-**Qwen2.5-0.5B** backbone every hour on 25+ finance and math datasets, using **Elastic
-Weight Consolidation (EWC)** to prevent catastrophic forgetting across training sessions.
-The entire pipeline runs unattended on free GitHub Actions infrastructure — no GPUs.
+Meridian.AI is a finance-specialized language model that continuously fine-tunes
+**Qwen3-0.6B-Base** every hour on 25 finance, math and instruction datasets, using
+**Elastic Weight Consolidation (EWC)** to limit forgetting across training sessions. The
+pipeline runs unattended on free GitHub Actions CPU runners. The model also runs locally
+on Snapdragon X NPUs ([guide](https://github.com/MeridianAlgo/FinAI/blob/main/docs/npu.md)).
 
-- **Base model:** [`Qwen/Qwen2.5-0.5B`](https://huggingface.co/Qwen/Qwen2.5-0.5B) (~494M params, Qwen2 architecture)
+> **v1.1.0 (December 2026):** the base model changed from Qwen2.5-0.5B to Qwen3-0.6B-Base,
+> and training restarted from the new base. Earlier Qwen2.5 checkpoints remain in this
+> repo's commit history.
+
+- **Base model:** [`Qwen/Qwen3-0.6B-Base`](https://huggingface.co/Qwen/Qwen3-0.6B-Base) (596M params, Qwen3 architecture)
 - **Continual learning:** Elastic Weight Consolidation (diagonal Fisher)
 - **Training cadence:** hourly GitHub Actions CI on CPU runners
 - **Source code & full docs:** [github.com/MeridianAlgo/FinAI](https://github.com/MeridianAlgo/FinAI)
 
 ## Usage
 
-The deployed checkpoint is a **standard Qwen2 model** — `trust_remote_code=True` is **not**
-required.
+The checkpoint is a **standard Qwen3 model**, so `trust_remote_code=True` is **not**
+required. Use `transformers>=5.0`.
 
 ```python
 import torch
@@ -46,8 +51,7 @@ tokenizer = AutoTokenizer.from_pretrained(repo_id, subfolder="checkpoint")
 model = AutoModelForCausalLM.from_pretrained(
     repo_id,
     subfolder="checkpoint",
-    torch_dtype=torch.float32,
-    low_cpu_mem_usage=True,
+    dtype=torch.float32,
 )
 model.eval()
 
@@ -62,16 +66,13 @@ with torch.no_grad():
     output = model.generate(
         **inputs,
         max_new_tokens=200,
-        do_sample=True,
-        temperature=0.8,
-        top_p=0.92,
-        repetition_penalty=1.3,
-        no_repeat_ngram_size=3,
+        do_sample=False,
+        repetition_penalty=1.1,
         pad_token_id=tokenizer.pad_token_id,
         eos_token_id=tokenizer.eos_token_id,
     )
 
-print(tokenizer.decode(output[0], skip_special_tokens=True))
+print(tokenizer.decode(output[0][inputs["input_ids"].shape[1]:], skip_special_tokens=True))
 ```
 
 Inputs are formatted with the `### Instruction: / ### Response:` template used during training.
@@ -80,19 +81,20 @@ Inputs are formatted with the `### Instruction: / ### Response:` template used d
 
 | Specification | Value |
 |:---|:---|
-| Base model | Qwen2.5-0.5B |
-| Architecture | Qwen2ForCausalLM |
-| Parameters | ~494M |
-| Context window | 32,768 tokens (Qwen2.5 default) |
-| Training dtype | bfloat16 |
-| Continual learning | Elastic Weight Consolidation (EWC) |
+| Base model | Qwen3-0.6B-Base |
+| Architecture | Qwen3ForCausalLM (28 layers, hidden 1,024, GQA 16/8) |
+| Parameters | 596M (440M trained; tied embeddings frozen) |
+| Context window | 32,768 tokens (trained at 256) |
+| Training dtype | float32 |
+| Objective | Causal LM loss on answers only (prompts masked) + EWC |
+| Continual learning | Elastic Weight Consolidation (top-8% diagonal Fisher, λ=200) |
 
 ## Training data
 
 A weighted streaming mix of 25+ finance and instruction datasets, including
 `gbharti/finance-alpaca`, `sujet-ai/Sujet-Finance-Instruct-177k`,
-`nvidia/OpenMathInstruct-2`, `HuggingFaceFW/fineweb-edu`, `yahma/alpaca-cleaned`, and the
-FinanceMTEB suite. See the
+`nvidia/OpenMathInstruct-2`, `yahma/alpaca-cleaned`, and the FinanceMTEB suite
+(`HuggingFaceFW/fineweb-edu` is in the curriculum but currently excluded on CI for memory). See the
 [repository README](https://github.com/MeridianAlgo/FinAI#dataset-curriculum) for the full
 curriculum and weights.
 

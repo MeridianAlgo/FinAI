@@ -1,6 +1,6 @@
 """Meridian.AI model helpers.
 
-Real training uses Qwen2.5-0.5B via ``AutoModelForCausalLM`` in ``train.py``.
+Real training fine-tunes Qwen3-0.6B-Base (BASE_MODEL) via ``AutoModelForCausalLM`` in ``train.py``.
 This module only provides a tiny model for smoke/unit tests so we don't ship a
 whole custom architecture just to exercise the trainer plumbing.
 """

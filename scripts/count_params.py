@@ -1,6 +1,6 @@
 """Count model parameters by component for analysis.
 
-Loads the current Meridian.AI checkpoint (or Qwen2.5-0.5B base) and reports
+Loads the current Meridian.AI checkpoint (or the base model) and reports
 parameter counts by layer group.
 """
 
@@ -33,7 +33,7 @@ def main():
         model_path = os.path.join(local_dir, subfolder)
     except Exception as e:
         print(f"  [WARN] Could not download checkpoint ({e}). Falling back to base model.")
-        model_path = "Qwen/Qwen2.5-0.5B"
+        model_path = os.getenv("BASE_MODEL", "Qwen/Qwen3-0.6B-Base")
 
     config = AutoConfig.from_pretrained(model_path)
     model = AutoModelForCausalLM.from_config(config)

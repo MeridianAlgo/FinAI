@@ -82,7 +82,7 @@ class MeridianTrainer:
 
         # Gradient checkpointing trades compute for memory: it re-runs the forward
         # pass during backward to avoid storing activations. That's a win for large
-        # batches/long sequences, but for a 0.5B model at batch=1/block=256 the
+        # batches/long sequences, but for a ~0.6B model at batch=1/block=256 the
         # activations are only a few hundred MB while the recompute ~doubles an
         # already-slow CPU backward — which on the 16GB runner meant a single
         # optimizer step couldn't finish before the RAM guard tripped (0 items
@@ -329,9 +329,25 @@ class MeridianTrainer:
             # creep is bounded regardless of when (or if) an optimizer step commits.
             micro_gc_every = int(os.getenv("GC_EVERY_MICROSTEPS", "4"))
 
+            # Wall-clock budget (minutes). Checked only at optimizer-step boundaries so a
+            # run never stops with half-accumulated gradients. Stopping here falls through
+            # to Fisher computation + the caller's save — unlike CI's outer `timeout`,
+            # which kills the process and loses the whole run.
+            budget_s = float(os.getenv("TRAIN_TIME_BUDGET_MIN", "0")) * 60.0
+
             for micro_step in range(
                 self.config.max_steps * self.config.gradient_accumulation_steps
             ):
+                if (
+                    budget_s > 0
+                    and micro_step % self.config.gradient_accumulation_steps == 0
+                    and time.time() - start_time >= budget_s
+                ):
+                    print(
+                        f"\n[BUDGET] {budget_s / 60:.0f}-min training budget reached after "
+                        f"{self.run_step} steps. Stopping cleanly to save."
+                    )
+                    break
                 if micro_gc_every > 0 and micro_step > 0 and (micro_step % micro_gc_every == 0):
                     gc.collect()
                 if self._memory_guard():

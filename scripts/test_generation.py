@@ -11,7 +11,7 @@ from transformers import AutoModelForCausalLM, AutoTokenizer
 
 
 def main():
-    model_path = os.getenv("MODEL_PATH", "Qwen/Qwen2.5-0.5B")
+    model_path = os.getenv("MODEL_PATH", "Qwen/Qwen3-0.6B-Base")
     tokenizer_id = os.getenv("TOKENIZER_ID", model_path)
 
     print(f"Loading model from {model_path}...")

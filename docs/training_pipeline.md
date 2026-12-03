@@ -1,250 +1,240 @@
 # Training Pipeline
 
-## Overview
+Meridian.AI trains once an hour on a GitHub-hosted `ubuntu-latest` runner (4 vCPU AMD EPYC
+7763, 16 GB RAM, no GPU). Each run resumes the checkpoint from the Hub, trains for up to 60
+minutes, and pushes the result back. Nothing persists on the runner between runs: the model
+lives on the Hub, and the data cursor lives in git.
 
-Meridian.AI trains itself hourly using GitHub Actions on free ubuntu-latest runners (16 GB RAM, 2-core CPU). Each run:
-
-1. Pulls the latest checkpoint from HuggingFace Hub
-2. Streams fresh financial training data
-3. Runs gradient updates with EWC regularization
-4. Pushes the updated checkpoint back to HuggingFace Hub
-5. Commits dataset state to the repository
-
-No persistent GPU infrastructure is required. The entire pipeline runs on GitHub's free tier.
+Workflow: [.github/workflows/train.yml](../.github/workflows/train.yml). Entry point:
+[train.py](../train.py).
 
 ---
 
-## Step-by-Step Execution Flow
+## Execution flow
 
-### Step 1: Pull Checkpoint
+### 1. Pull checkpoint
 
-Downloads `meridianal/FinAI/checkpoint/` from HuggingFace Hub into `./checkpoint/` on the runner.
+`snapshot_download` fetches `checkpoint/**` from `meridianal/FinAI`, with 8 attempts and
+capped exponential backoff, because shared Actions IPs get HTTP 429 from the Hub. A failed
+pull **aborts the job**. The alternative would be training from scratch and overwriting the
+good checkpoint. A repo with no checkpoint at all is accepted only when
+`ALLOW_FRESH_START=1`.
 
-If no checkpoint exists (first ever run, or after a nuke-and-seed), training starts fresh from `Qwen/Qwen2.5-0.5B`.
+### 2. Resume, or switch base model (`train.py`)
 
-### Step 2: Lint & Format
+`train.py` decides which base the checkpoint came from:
 
-```bash
-black . --quiet
-ruff check . --fix --quiet
-```
+1. `checkpoint/meridian_meta.json` → `base_model` (written by every run since v1.1.0), else
+2. `config.json` → `model_type` (`qwen2` ⇒ `Qwen/Qwen2.5-0.5B`, for older checkpoints).
 
-Any formatting changes are committed back to the repo at the end of the run.
-
-### Step 3: Train (`train.py`)
-
-Full flow inside `train.py`:
-
-1. Load model — resume checkpoint if architecture matches (`model_type` must be `qwen2` or `llama`)
-2. Load tokenizer from `TOKENIZER_ID` (default: `Qwen/Qwen2.5-0.5B`)
-3. Restore EWC state from `checkpoint/ewc_state.pt` if available
-4. Load dataset position counter from `checkpoint/dataset_state.json` (used to derive shuffle seed)
-5. Create streaming dataloader with weighted curriculum mix (shuffled with run-specific seed)
-6. Train for `MAX_STEPS` gradient update steps
-7. Save checkpoint (weights only — optimizer is omitted to save space)
-8. Compute Fisher Information Matrix for next run's EWC
-9. Save updated dataset state
-
-### Step 4: Upload Checkpoint
-
-Uploads `./checkpoint/` → `meridianal/FinAI/checkpoint/` on HuggingFace Hub.
-
-Also uploads `./README.md` as the HuggingFace model card.
-
-### Step 5: Sync State
-
-Commits any changed files (dataset state JSON, formatting diffs) back to the `main` branch.
-
----
-
-## Memory Management
-
-GitHub's free ubuntu-latest runners provide approximately 16 GB RAM. The training loop uses several layered defenses:
-
-### AdaFactor Optimizer
-
-Standard AdamW stores first and second moment estimates for every parameter — roughly 2× the model size in RAM (~1 GB for 0.5B params). AdaFactor uses a factored second-moment estimate, reducing optimizer RAM by ~75%.
-
-### Gradient Checkpointing
-
-Instead of storing all intermediate activations for the backward pass, gradient checkpointing recomputes them from saved layer inputs. This trades ~30% extra compute for ~60% less activation memory.
-
-### Soft RAM Throttle (`SOFT_RAM_GB` / `SOFT_RAM_PCT`)
-
-When RAM exceeds the soft threshold, the sequence length of the current batch is truncated by 25% (down to `MIN_THROTTLE_SEQ_LEN` minimum). This immediately reduces the quadratic attention memory cost.
-
-### Hard RAM Guard (`HARD_RAM_GUARD` / `MAX_RAM_GB`)
-
-When RAM exceeds the hard ceiling, the trainer immediately saves a weights-only checkpoint and exits cleanly. The next run resumes from this checkpoint.
-
-### Fisher Top-K Pruning (v6.0.1)
-
-After training, EWC uses a **top-K-ratio pruning** strategy (`FISHER_TOP_K_RATIO=0.08`): the 8% of parameter tensors with the highest total Fisher magnitude are kept; the rest are discarded. This is much more effective than the previous `FISHER_THRESHOLD` per-element approach, which kept entire parameter tensors if ANY element exceeded the threshold — resulting in all 290 tensors being retained (~1.88 GB).
-
-With top-K=8%:
-- ~23 of 290 parameter tensors retained (the most Fisher-important weights)
-- Estimated EWC state size: ~158 MB (down from 1.88 GB)
-- Parameters kept represent the most "critical" weights for the EWC penalty
-
-### Optimizer State Skipped on Save
-
-The AdaFactor optimizer state is large (>500 MB for 0.5B params). It is not saved to disk (`SKIP_OPTIMIZER_SAVE=1`). Each run starts with a fresh optimizer, which is fine for the cosine-annealing-per-run LR schedule.
-
----
-
-## Learning Rate Schedule
-
-Each training run uses a cosine annealing schedule with linear warmup — treating each hourly run as an independent "warm restart":
-
-```
-warmup_steps = max_steps × warmup_ratio (default: 6%)
-
-if step < warmup_steps:
-    lr = peak_lr × (step + 1) / (warmup_steps + 1)
-else:
-    progress = (step - warmup_steps) / (max_steps - warmup_steps)
-    lr = min_lr + (peak_lr - min_lr) × 0.5 × (1 + cos(π × progress))
-```
-
-Default `min_lr = peak_lr × 0.1`. This means LR decays to 10% of peak by the end of each run.
-
----
-
-## Dataset Streaming & Curriculum
-
-Training data is never fully downloaded. `datasets` library streams examples record-by-record. The pipeline uses a weighted round-robin across multiple datasets:
-
-```python
-FinanceDataPipeline.DATASETS = [
-    {"name": "gbharti/finance-alpaca",                  "weight": 0.26},  # Finance Q&A
-    {"name": "sujet-ai/Sujet-Finance-Instruct-177k",    "weight": 0.18},  # Finance instruct
-    {"name": "nvidia/OpenMathInstruct-2",               "weight": 0.15},  # Math reasoning
-    {"name": "HuggingFaceFW/fineweb-edu",               "weight": 0.12},  # General knowledge
-    {"name": "yahma/alpaca-cleaned",                    "weight": 0.05},  # Instruction format
-    # + FinGPT, nickmuchi/financial-classification, 20 FinanceMTEB datasets
-]
-```
-
-Data is formatted as instruction-response pairs:
-
-```
-### Instruction:
-{instruction or prompt}
-
-### Response:
-{text or label}{eos_token}
-```
-
-The pipeline tracks `processed_items` (total examples seen across all runs) and derives a **shuffle seed** (`processed_items % 100_000`) for each dataset. This ensures each hourly run samples a different region of every dataset without the sequential `dataset.skip(N)` overhead that was previously used — which required downloading thousands of items before yielding training examples (causing ~70-minute wasted time per run when `processed_items` was large).
-
-Per-run data intake is capped at `MAX_BYTES` (default: 25 MB as of v6.0.0, previously 15 MB) to keep each run's training data consistent regardless of step count.
-
----
-
-## Checkpoint Structure
-
-After a training run, `./checkpoint/` contains:
-
-```
-checkpoint/
-├── config.json           # Model config (Qwen2 architecture)
-├── model.safetensors     # Model weights
-├── tokenizer.json        # Tokenizer
-├── tokenizer_config.json
-├── special_tokens_map.json
-├── trainer_state.pt      # global_step, best_loss (no optimizer)
-├── ewc_state.pt          # Fisher diag + prev params (for next run's EWC)
-└── dataset_state.json    # processed_items count
-```
-
-### Resuming
-
-On startup, `train.py`:
-1. Checks `checkpoint/config.json` for `model_type` — rejects if not `qwen2` or `llama`
-2. Loads model via `AutoModelForCausalLM.from_pretrained(checkpoint_path)`
-3. Loads `trainer_state.pt` to restore `global_step` and `best_loss`
-4. Loads `ewc_state.pt`, validates tensor shapes against current model
-
----
-
-## Failure Handling
-
-The CI workflow monitors training output for error patterns:
-
-| Pattern | Action |
+| Checkpoint base vs `BASE_MODEL` | What happens |
 |:---|:---|
-| >50 `[ERROR]` lines | Creates GitHub Issue with error summary |
-| `CUDA out of memory` | Creates GitHub Issue (shouldn't happen on CPU) |
-| `Loss is NaN` | Creates GitHub Issue |
-| `RuntimeError` | Creates GitHub Issue |
-| Exit code non-zero | Checkpoint still uploaded (training may have partially succeeded) |
+| Same (or unknown) | Load the weights; restore `global_step` from `trainer_state.pt` |
+| Different | **Base switch.** Weights, config, tokenizer, `trainer_state.pt` and `ewc_state.pt` move to `checkpoint_retired/`; training starts from `BASE_MODEL`; `global_step` restarts at 0 |
+| No weights | Start from `BASE_MODEL` |
 
-Individual NaN batches are skipped automatically. Training continues until `MAX_STEPS` is reached.
+The dataset cursor (`dataset_state.json`) is kept across a base switch, so a new base model
+continues through the data curriculum instead of replaying it. On the Hub, the retired
+weights stay in the repo's git history.
 
-### Exit code 143 (SIGTERM) — backward-pass OOM
+### 3. Model setup
 
-`Process completed with exit code 143` means the runner SIGTERM-killed the whole step process tree (`128 + 15`). It is **not** a clean exit — the workflow's `exit 0` safety net never runs because bash itself is killed. The signature in the log is output that stops immediately after:
+- **dtype**: `DTYPE`, default `float32`. The runner CPU has no AVX512-BF16 or AMX, so
+  PyTorch emulates bfloat16 in software: measured **1.0 tok/s** for the old 494M model in
+  bf16, and fp32 is 20x faster on the same hardware
+  ([benchmarks](benchmarks/2026-08-12-sweep-final.md)).
+- **Frozen embeddings** (`FREEZE_EMBEDDINGS=1`): Qwen3-0.6B ties its input embedding to
+  its LM head; that 151,936 × 1,024 matrix (156M params) is frozen. The forward pass is
+  unchanged, but backward skips its weight gradient. That saves ~0.6 GB of fp32 gradients
+  plus a vocab-sized GEMM per step, and pins the token geometry the base learned.
+- **No KV cache** while training (`use_cache=False`); gradient checkpointing is off by
+  default (`GRADIENT_CHECKPOINTING=0`): at block 256 it saves little memory and roughly
+  doubles backward time on CPU.
+
+### 4. Data (`meridian/data/pipeline.py`)
+
+25 HuggingFace datasets are streamed, never downloaded in full, in a weighted round-robin:
+
+| Dataset | Weight | Content |
+|:---|---:|:---|
+| `gbharti/finance-alpaca` | 26% | Finance Q&A |
+| `sujet-ai/Sujet-Finance-Instruct-177k` | 18% | Finance instructions |
+| `nvidia/OpenMathInstruct-2` | 15% | Math reasoning (heavy; see below) |
+| `HuggingFaceFW/fineweb-edu` | 12% | General text (**excluded on CI**: row-groups too large for 16 GB) |
+| `yahma/alpaca-cleaned` | 5% | General instructions |
+| `FinGPT/fingpt-sentiment-train` | 4% | News sentiment |
+| FinanceMTEB suite + others | ~20% | Sentiment, ESG, FOMC, FinQA, TAT-QA, fraud, FLS, … |
+
+Every item becomes a `(prompt, completion)` pair:
 
 ```
-[CASCADE CHECK] Initial Loss of this run: 2.6146
+### Instruction:            ┐
+{instruction / template}    │ prompt  → labels = -100 (not trained on)
+                            │
+### Response:               ┘
+{answer}<|endoftext|>       ← completion → trained on, including the EOS token
 ```
 
-i.e. the forward pass completed but the **backward pass** pushed peak RAM past the ~16 GB runner ceiling. The hard/soft RAM guards only evaluate *between* micro-steps, so they cannot intercept a spike inside a single `backward()`.
+Plain-text items have an empty prompt and are trained on in full. Two rules that changed in
+v1.1.0:
 
-**Mitigation (applied in v1.0.0):** `BLOCK_SIZE 512 → 384` (lower activation peak) and `SOFT_RAM_GB 12.5 → 11.0` (earlier sequence truncation). If it recurs, lower `BLOCK_SIZE` to `256`.
+- **Answer-only loss** (`LOSS_ON_PROMPT=0`). Gradient on the instruction header and the
+  question text teaches nothing useful and pulls the model away from its base.
+- **EOS is trained.** Qwen's `pad_token_id` *equals* its `eos_token_id`. The old pipeline
+  built labels and attention masks with `ids == pad_id`, which also masked every real EOS,
+  so the model never learned to stop. Masks are now built from sequence lengths.
+
+Templated classification items with no label are dropped (they used to teach the model to
+answer with nothing). Items whose prompt fills the whole block are dropped too.
+
+Each run shuffles with a seed derived from the cursor (`processed_items % 100000`), so
+consecutive runs see different samples without paying for `dataset.skip(N)`. Intake is
+capped at `MAX_BYTES` per run. At most `MAX_HEAVY_CONCURRENT` heavy datasets stream at
+once, rotated per run, because their multi-GB Parquet row-groups dominated RAM.
+
+### 5. Train (`meridian/training/trainer.py`)
+
+- **Optimizer**: Adafactor (factored second moments: tiny state, unlike AdamW's 2× params).
+- **Effective batch**: `BATCH_SIZE × GRAD_ACCUM` = 1 × 8.
+- **LR**: per-run linear warmup (6% of `MAX_STEPS`) then cosine to 10% of peak; peak `3e-5`.
+- **Gradient clipping** at 1.0; a non-finite norm skips the step.
+- **EWC** (below) adds its gradient every micro-step and its penalty to the logged loss.
+- **Time budget** (`TRAIN_TIME_BUDGET_MIN=60`): checked at optimizer-step boundaries. When
+  reached, the loop exits normally, so Fisher is computed and the checkpoint saved. The
+  workflow's outer `timeout 4800` is only a backstop; hitting it kills the process and
+  loses the run.
+
+### 6. EWC (`meridian/training/ewc.py`)
+
+After training, the diagonal Fisher information is estimated on `EWC_SAMPLES` batches
+(truncated to `FISHER_SEQ_LEN` tokens). Only the top `FISHER_TOP_K_RATIO` (8%) of entries
+are kept, together with those weights' current values, in `ewc_state.pt`. The next run
+adds `λ/2 · Σ F_i (θ_i − θ*_i)²` with `λ = EWC_LAMBDA` (200), anchoring the weights
+that mattered most. Frozen parameters are skipped. A state file that doesn't match the
+model (e.g. after a base switch) is dropped.
+
+### 7. Save, upload, smoke test, sync
+
+`checkpoint/` gets `model.safetensors`, config, tokenizer, `trainer_state.pt` (step
+counter only; optimizer state is skipped to save upload time), `ewc_state.pt`,
+`meridian_meta.json` and `dataset_state.json`. It is uploaded to the Hub. The workflow then
+greedy-decodes two finance prompts as a collapse check, and commits `dataset_state.json` to
+`main`.
 
 ---
 
-## Environment Variables — Full Reference
+## Memory model (16 GB runner, fp32, Qwen3-0.6B)
 
-See [README.md](../README.md#environment-variables-reference) for the complete table.
+| Component | Approx. |
+|:---|---:|
+| Weights (596M × 4 B) | 2.4 GB |
+| Gradients (440M trainable × 4 B; embeddings frozen) | 1.8 GB |
+| Adafactor state | < 0.1 GB |
+| Activations + logits at block 256, batch 1 | ~1 GB |
+| Streaming pipeline (Arrow row-groups, shuffle buffers) | ~4–5 GB |
+| **Total** | **~10–11 GB** |
 
-### Quick Reference (CI Defaults — v1.0.0 Production)
-
-```bash
-MAX_STEPS=150          # Steps per run
-BATCH_SIZE=1           # Micro-batch size
-GRAD_ACCUM=4           # Effective batch size = 4
-BLOCK_SIZE=384         # Sequence length (lowered 512→384 in v1.0.0 to fit 16 GB backward peak)
-LEARNING_RATE=5e-5     # Peak LR
-DTYPE=bfloat16         # Model precision
-OPTIMIZER=adafactor    # Memory-efficient optimizer
-USE_EWC=1              # Enable continual learning
-EWC_LAMBDA=75.0        # EWC regularization
-EWC_SAMPLES=20         # Fisher estimation batches
-HARD_RAM_GUARD=1       # Emergency save at 14.0 GB
-MAX_RAM_GB=14.0
-SOFT_RAM_GB=11.0       # Begin sequence throttle (lowered 12.5→11.0 in v1.0.0)
-SOFT_RAM_PCT=72
-MAX_BYTES=26214400     # 25 MB data per run
-GRADIENT_CHECKPOINTING=1
-SKIP_OPTIMIZER_SAVE=1
-FREE_OPTIMIZER_BEFORE_FISHER=1
-FISHER_SEQ_LEN=64
-FISHER_THRESHOLD=5e-4
-FISHER_TOP_K_RATIO=0.08  # Keep top 8% of params by Fisher magnitude (~158 MB EWC state)
-```
+These are estimates, not measurements, and the first v1.1.0 runs are the measurement. The
+guards stay in place: the **soft cap** (`SOFT_RAM_GB` 12.5 / `SOFT_RAM_PCT` 80) truncates
+sequences by 25% per trigger, down to `MIN_THROTTLE_SEQ_LEN`. The **hard guard**
+(`MAX_RAM_GB` 14.5) saves weights and stops before the kernel OOM-kills the job (exit 143).
 
 ---
 
-## Running Training Locally
+## Throughput
 
-### With HuggingFace checkpoint sync
+| Setup | tok/s on the runner | Source |
+|:---|---:|:---|
+| v1.0.x: Qwen2.5-0.5B, bf16, batch 1, accum 2 | **1.0** | Measured (Comet, benchmark control) |
+| v1.1.0: Qwen3-0.6B, fp32, embeddings frozen | ~20–30 expected | Estimated: ~3.3 GFLOP/token at the measured 80–118 GFLOP/s |
+
+Watch `tokens_per_sec` in Comet, or the `| N tok/s` field in the step log, on the first
+v1.1.0 runs to confirm.
+
+---
+
+## Environment variables
+
+CI values are in `train.yml`; defaults apply when unset.
+
+### Model & run
+
+| Variable | Default | CI | Meaning |
+|:---|:---|:---|:---|
+| `BASE_MODEL` | `Qwen/Qwen3-0.6B-Base` | same | Base model id; a change triggers a base switch |
+| `TOKENIZER_ID` | `BASE_MODEL` | – | Tokenizer override (fresh starts only) |
+| `DTYPE` | `float32` | `float32` | `bfloat16` only on CPUs with native bf16 |
+| `FREEZE_EMBEDDINGS` | `1` | `1` | Freeze tied embedding / LM head |
+| `MAX_STEPS` | `50` | `80` | Max optimizer steps per run |
+| `TRAIN_TIME_BUDGET_MIN` | `0` (off) | `60` | Clean stop after N minutes |
+| `BATCH_SIZE` | `1` | `1` | Sequences per micro-step |
+| `GRAD_ACCUM` | `8` | `8` | Micro-steps per optimizer step |
+| `LEARNING_RATE` | `3e-5` | `3e-5` | Peak LR |
+| `TOTAL_STEPS` | `100000` | same | Recorded for reference |
+| `BLOCK_SIZE` | `256` | `256` | Max tokens per example |
+| `OPTIMIZER` | `adamw` | `adafactor` | `adafactor` or `adamw` |
+| `GRADIENT_CHECKPOINTING` | `0` | `0` | Recompute activations in backward |
+| `SAVE_STEPS` / `LOG_STEPS` | `50` / `5` | – | Mid-run save / console log cadence |
+| `CHECKPOINT_PATH` | `./checkpoint` | – | Local checkpoint dir |
+
+### Data
+
+| Variable | Default | CI | Meaning |
+|:---|:---|:---|:---|
+| `LOSS_ON_PROMPT` | `0` | `0` | `1` = also train on prompt tokens |
+| `MAX_BYTES` | 15 MB | 25 MB | Text intake per run |
+| `SHUFFLE_BUFFER` | `128` | `128` | Streaming shuffle look-ahead, per dataset |
+| `MAX_HEAVY_CONCURRENT` | `1` | `1` | Heavy datasets streamed at once (0 = no cap) |
+| `EXCLUDE_DATASETS` | – | `HuggingFaceFW/fineweb-edu` | Comma-separated names to skip |
+| `USE_LIGHT_DATASETS` | `0` | `0` | Small dataset subset (debugging) |
+
+### EWC
+
+| Variable | Default | CI | Meaning |
+|:---|:---|:---|:---|
+| `USE_EWC` | `1` | `1` | Enable EWC |
+| `EWC_LAMBDA` | `200` | `200` | Penalty strength |
+| `EWC_SAMPLES` | `20` | `20` | Batches for Fisher estimation |
+| `FISHER_SEQ_LEN` | `64` | `64` | Tokens per Fisher batch |
+| `FISHER_TOP_K_RATIO` | `0.08` | `0.08` | Fraction of Fisher entries kept |
+| `SKIP_FISHER` | `0` | `0` | Skip Fisher (next run has no EWC anchor) |
+| `FREE_OPTIMIZER_BEFORE_FISHER` | `1` | `1` | Free optimizer RAM first |
+
+### Memory guards & housekeeping
+
+| Variable | Default | CI | Meaning |
+|:---|:---|:---|:---|
+| `HARD_RAM_GUARD` | `0` | `1` | Enable the hard stop |
+| `MAX_RAM_GB` / `MAX_RAM_PCT` | off | `14.5` / – | Hard-stop thresholds |
+| `SOFT_RAM_GB` / `SOFT_RAM_PCT` | off | `12.5` / `80` | Sequence-truncation thresholds |
+| `MIN_THROTTLE_SEQ_LEN` | `128` | `64` | Floor for truncation |
+| `GC_EVERY_STEPS` / `GC_EVERY_MICROSTEPS` | `5` / `4` | `2` / `4` | Python GC cadence |
+| `SKIP_OPTIMIZER_SAVE` | `0` | `1` | Don't save optimizer state mid-run |
+| `FORCE_BIN_SAVE` | `0` | – | Save `pytorch_model.bin` (Windows mmap workaround) |
+| `COMET_API_KEY` / `COMET_CONTINUOUS` | – / `1` | secret / `1` | Experiment tracking; one experiment across runs |
+| `DEBUG_STEPS` | `0` | `0` | Verbose per-micro-step logging |
+| `FAST_MODE` / `SMOKE_TEST` | `0` | – | Quick debug run / tiny random model |
+
+---
+
+## Failure handling
+
+- **>50 `[ERROR]` lines or a fatal pattern** (`RuntimeError`, `FATAL`, NaN): the workflow
+  opens or comments on a `training-failure` GitHub issue. The checkpoint is still uploaded.
+- **NaN loss / non-finite grads**: that batch or step is skipped.
+- **Exit 143** (SIGTERM, usually a backward-pass OOM): the guards check between
+  micro-steps and cannot catch a spike *inside* `backward()`. Lower `BLOCK_SIZE` or
+  `SOFT_RAM_GB`.
+- **Hub 429**: loads retry with backoff, then fall back to the `HF_HOME` cache, which
+  `actions/cache` persists.
+
+## Running locally
 
 ```bash
-export HF_TOKEN=hf_xxxxx
-export CHECKPOINT_PATH=./checkpoint
-python train.py
+SMOKE_TEST=1 python train.py                       # tiny random model, no downloads
+FAST_MODE=1 python train.py                        # real model, 5 steps, tiny blocks
+HF_TOKEN=... TRAIN_TIME_BUDGET_MIN=30 python train.py
 ```
 
-### Without HuggingFace (offline, fresh start)
-
-```bash
-MAX_STEPS=50 BATCH_SIZE=1 GRAD_ACCUM=2 BLOCK_SIZE=128 python train.py
-```
-
-### Smoke test (no external dependencies)
-
-```bash
-SMOKE_TEST=1 FAST_MODE=1 python train.py
-```
+Training a 0.6B model needs a CUDA GPU or a fast x86 CPU. On a Snapdragon X laptop, leave
+training to CI and use the NPU for inference ([npu.md](npu.md)).

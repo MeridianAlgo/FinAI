@@ -1,7 +1,7 @@
 [project]
 name = "meridian-smoe"
-version = "6.0.0"
-description = "Meridian.AI: Qwen2.5-0.5B finance LLM with hourly continual learning and EWC"
+version = "1.1.0"
+description = "Meridian.AI: Qwen3-0.6B finance LLM with hourly continual learning and EWC"
 requires-python = ">=3.10"
 
 [tool.ruff]

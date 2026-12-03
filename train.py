@@ -1,7 +1,7 @@
 """Meridian.AI Training Script.
 
 Orchestrates:
- 1. Model initialization / checkpoint resume
+ 1. Model initialization / checkpoint resume (or a deliberate switch to a new base model)
  2. Finance-focused data pipeline
  3. Continual training with EWC
  4. Checkpoint saving for HuggingFace upload
@@ -10,6 +10,7 @@ Orchestrates:
 import json
 import multiprocessing
 import os
+import shutil
 import signal
 import time
 import traceback
@@ -21,7 +22,7 @@ except Exception:
 
 import torch
 from dotenv import load_dotenv
-from transformers import AutoTokenizer
+from transformers import AutoModelForCausalLM, AutoTokenizer
 
 from meridian.data.pipeline import create_dataloader, create_smoke_dataloader
 from meridian.model import build_smoke_model
@@ -35,6 +36,37 @@ if os.name == "nt":
         multiprocessing.set_start_method("spawn", force=True)
     except RuntimeError:
         pass
+
+# The base model every checkpoint descends from. Qwen3-0.6B-Base replaced Qwen2.5-0.5B in
+# v1.1.0: it is markedly stronger at the same scale (MMLU 52.8 vs 47.5, GSM8K 59.6 vs 41.6
+# per the Qwen3 technical report), stays a plain dense transformer (fast on CPU, unlike the
+# hybrid linear-attention Qwen3.5), and is the family Windows ML can compile for the
+# Snapdragon Hexagon NPU (see scripts/npu_export.py).
+DEFAULT_BASE_MODEL = "Qwen/Qwen3-0.6B-Base"
+
+# Written next to the weights so a run knows which base a checkpoint came from.
+META_FILE = "meridian_meta.json"
+
+# Checkpoints saved before META_FILE existed are identified by config.json's model_type.
+LEGACY_MODEL_TYPES = {"qwen2": "Qwen/Qwen2.5-0.5B"}
+
+# Files that belong to a specific base model and must not survive a base switch.
+BASE_SPECIFIC_FILES = [
+    "model.safetensors",
+    "pytorch_model.bin",
+    "config.json",
+    "generation_config.json",
+    "trainer_state.pt",
+    "ewc_state.pt",
+    "tokenizer.json",
+    "tokenizer_config.json",
+    "special_tokens_map.json",
+    "added_tokens.json",
+    "vocab.json",
+    "merges.txt",
+    "chat_template.jinja",
+    META_FILE,
+]
 
 
 def sigterm_handler(signum, frame):
@@ -77,13 +109,50 @@ def hf_load_with_retry(build, label: str, max_attempts: int = 5):
         raise last_err
 
 
+def checkpoint_base_model(checkpoint_path: str):
+    """Return the base model id a local checkpoint descends from, or None if unknown."""
+    meta_path = os.path.join(checkpoint_path, META_FILE)
+    if os.path.exists(meta_path):
+        try:
+            with open(meta_path) as f:
+                return json.load(f).get("base_model")
+        except Exception:
+            pass
+    cfg_path = os.path.join(checkpoint_path, "config.json")
+    if os.path.exists(cfg_path):
+        try:
+            with open(cfg_path) as f:
+                return LEGACY_MODEL_TYPES.get(json.load(f).get("model_type"))
+        except Exception:
+            pass
+    return None
+
+
+def retire_checkpoint(checkpoint_path: str, old_base: str) -> None:
+    """Move a checkpoint from another base model aside so this run starts clean.
+
+    The files go to ``<checkpoint>/../checkpoint_retired/`` locally; on the Hub the old
+    weights stay in the repo's git history, so nothing is unrecoverable.
+    """
+    retired = os.path.join(os.path.dirname(os.path.abspath(checkpoint_path)), "checkpoint_retired")
+    os.makedirs(retired, exist_ok=True)
+    moved = []
+    for name in BASE_SPECIFIC_FILES:
+        src = os.path.join(checkpoint_path, name)
+        if os.path.exists(src):
+            shutil.move(src, os.path.join(retired, name))
+            moved.append(name)
+    print(f"  [SWITCH] Retired {len(moved)} files from the {old_base} checkpoint -> {retired}")
+
+
 def main():
+    base_model = os.getenv("BASE_MODEL", DEFAULT_BASE_MODEL)
     print("=" * 70)
-    print("  MeridianAI v1.0.2 (Production) — Finance LLM Training (Qwen2.5-0.5B base)")
-    print("  Fine-tuning: Qwen2.5-0.5B via AdaFactor + EWC continual learning")
+    print("  MeridianAI v1.1.0 — Finance LLM continual training")
+    print(f"  Base model: {base_model} | Adafactor + EWC")
     print("=" * 70)
 
-    # FAST_MODE is for quick local debugging on CPU (keeps the real model, but avoids heavy pipelines)
+    # FAST_MODE is for quick debugging (keeps the real model, but avoids heavy pipelines)
     if os.getenv("FAST_MODE", "0") == "1":
         os.environ.setdefault("USE_LIGHT_DATASETS", "1")
         os.environ.setdefault("MAX_STEPS", "5")
@@ -134,144 +203,96 @@ def main():
     # ── Full Training Mode ───────────────────────────────────────────────
     print("\n[MODE] Full Training — Hourly Continual Learning\n")
 
-    # 1. Load dataset state
+    # 1. Dataset cursor. It indexes the data stream, not the model, so it survives a base
+    # switch: a new base continues through the curriculum rather than replaying it.
     processed_items = 0
-    state_files = [
-        os.path.join(checkpoint_path, "dataset_state.json"),
-        state_path,
-        "dataset_state.json",
-    ]
-
     found_items = []
-    for sp in state_files:
+    for sp in [os.path.join(checkpoint_path, "dataset_state.json"), state_path]:
         if os.path.exists(sp):
             try:
                 with open(sp, "r") as f:
-                    state = json.load(f)
-                    val = state.get("processed_items", 0)
-                    found_items.append(val)
-                    print(f"  Found state in {sp}: {val}")
+                    val = json.load(f).get("processed_items", 0)
+                found_items.append(val)
+                print(f"  Found state in {sp}: {val}")
             except Exception:
                 pass
-
     if found_items:
         processed_items = max(found_items)
         print(f"  Resuming from maximum dataset index: {processed_items}")
     else:
         print("  No dataset state found, starting from 0.")
 
-    # 2. Configuration — Upgrading to Qwen2.5-0.5B for better capacity and reasoning
-    model_id = "Qwen/Qwen2.5-0.5B"
-    tokenizer_id = os.getenv("TOKENIZER_ID", "Qwen/Qwen2.5-0.5B")
-    print(f"\n[INFO] Using base model: {model_id}")
-    print(f"[INFO] Using tokenizer: {tokenizer_id}")
+    # 2. Precision. float32 is the default because the CI runners (AMD EPYC, no
+    # AVX512-BF16/AMX) emulate bfloat16 in software: measured 20x slower than fp32
+    # (docs/benchmarks/2026-08-12-sweep-final.md). Only use bf16 on hardware with native
+    # support.
+    requested_dtype = os.getenv("DTYPE", "float32").lower()
+    dtype = torch.bfloat16 if requested_dtype in {"bf16", "bfloat16"} else torch.float32
+    print(f"\n[INFO] Base model: {base_model} | dtype: {dtype}")
 
-    # 3. Model initialization or resume
-    model_loaded = False
-    checkpoint_path = os.getenv("CHECKPOINT_PATH", "./checkpoint")
-    checkpoint_weights = os.path.join(checkpoint_path, "model.safetensors")
-    # Also accept pytorch_model.bin (older format)
-    if not os.path.exists(checkpoint_weights):
-        bin_path = os.path.join(checkpoint_path, "pytorch_model.bin")
-        if os.path.exists(bin_path):
-            checkpoint_weights = bin_path
-
-    requested_dtype = os.getenv("DTYPE", "bfloat16").lower()
-    use_bf16 = requested_dtype in {"bf16", "bfloat16"}
-
-    if os.path.exists(checkpoint_weights):
-        print(f"  [DEBUG] Found model weights at {checkpoint_weights}. Checking architecture...")
-        # Verify checkpoint architecture matches expected model before loading
-        arch_ok = False
-        try:
-            ckpt_cfg_path = os.path.join(checkpoint_path, "config.json")
-            if os.path.exists(ckpt_cfg_path):
-                with open(ckpt_cfg_path) as _f:
-                    ckpt_cfg = json.load(_f)
-                arch_ok = ckpt_cfg.get("model_type") in ["llama", "qwen2"]
-        except Exception:
-            pass
-
-        if not arch_ok:
+    # 3. Resume, or start from the base model.
+    hf_token = os.getenv("HF_TOKEN")
+    model = None
+    has_weights = any(
+        os.path.exists(os.path.join(checkpoint_path, f))
+        for f in ("model.safetensors", "pytorch_model.bin")
+    )
+    if has_weights:
+        ckpt_base = checkpoint_base_model(checkpoint_path)
+        if ckpt_base is not None and ckpt_base != base_model:
             print(
-                "  [WARN] Checkpoint architecture mismatch (old model). "
-                f"Discarding checkpoint and loading {model_id} fresh."
+                f"  [SWITCH] Checkpoint was trained from {ckpt_base}, but BASE_MODEL is "
+                f"{base_model}. Starting fresh from the new base."
             )
+            retire_checkpoint(checkpoint_path, ckpt_base)
         else:
             try:
-                from transformers import AutoModelForCausalLM
-
                 model = AutoModelForCausalLM.from_pretrained(
-                    checkpoint_path,
-                    torch_dtype=torch.bfloat16 if use_bf16 else torch.float32,
-                    low_cpu_mem_usage=True,
+                    checkpoint_path, dtype=dtype, low_cpu_mem_usage=True
                 )
                 print("  [OK] Checkpoint loaded - continuing training")
-                model_loaded = True
             except Exception as e:
-                if use_bf16:
-                    print(f"  [WARN] bf16 resume load failed ({e}). Falling back to float32.")
-                    from transformers import AutoModelForCausalLM
-
-                    model = AutoModelForCausalLM.from_pretrained(
-                        checkpoint_path,
-                        torch_dtype=torch.float32,
-                        low_cpu_mem_usage=True,
-                    )
-                    print("  [OK] Checkpoint loaded (float32 fallback) - continuing training")
-                    model_loaded = True
-                else:
-                    print(f"  [FAIL] Checkpoint load failed: {e}")
+                print(f"  [FAIL] Checkpoint load failed ({e}); starting from base model.")
+                model = None
     else:
-        print(f"  [DEBUG] No checkpoint weights found at {checkpoint_weights}.")
+        print(f"  No checkpoint weights in {checkpoint_path}.")
+    model_loaded = model is not None
 
-    if not model_loaded:
-        print(f"  Loading pre-trained model {model_id} from HuggingFace...")
-        from transformers import AutoModelForCausalLM
-
-        hf_token = os.getenv("HF_TOKEN")
+    if model is None:
+        print(f"  Loading pre-trained model {base_model} from HuggingFace...")
 
         def _build_model(offline: bool):
-            common = dict(low_cpu_mem_usage=True, local_files_only=offline)
+            kwargs = dict(dtype=dtype, low_cpu_mem_usage=True, local_files_only=offline)
             if hf_token:
-                common["token"] = hf_token
-            try:
-                return AutoModelForCausalLM.from_pretrained(
-                    model_id,
-                    torch_dtype=torch.bfloat16 if use_bf16 else torch.float32,
-                    **common,
-                )
-            except Exception as e:
-                if use_bf16 and "429" not in str(e) and "Too Many Requests" not in str(e):
-                    print(f"  [WARN] bf16 load failed ({e}). Falling back to float32.")
-                    return AutoModelForCausalLM.from_pretrained(
-                        model_id, torch_dtype=torch.float32, **common
-                    )
-                raise
+                kwargs["token"] = hf_token
+            return AutoModelForCausalLM.from_pretrained(base_model, **kwargs)
 
-        model = hf_load_with_retry(_build_model, label=f"base model {model_id}")
+        model = hf_load_with_retry(_build_model, label=f"base model {base_model}")
 
-    if os.getenv("GRADIENT_CHECKPOINTING", "1") == "1":
-        try:
-            model.gradient_checkpointing_enable()
-            if hasattr(model, "config") and hasattr(model.config, "use_cache"):
-                model.config.use_cache = False
-            print("  [OK] Gradient Checkpointing enabled")
-        except Exception as e:
-            print(f"  [WARN] Failed to enable gradient checkpointing: {e}")
+    # 4. Freeze the (tied) embedding / LM-head matrix. On Qwen3-0.6B it is 156M of the
+    # 596M parameters: freezing it skips ~0.6 GB of fp32 gradients plus the
+    # vocab x hidden weight-gradient GEMM every step, and keeps the token geometry the base
+    # model learned from 36T tokens fixed, which is the single largest source of drift.
+    if os.getenv("FREEZE_EMBEDDINGS", "1") == "1":
+        emb = model.get_input_embeddings()
+        emb.weight.requires_grad_(False)
+        out = model.get_output_embeddings()
+        if out is not None and out.weight is not emb.weight:
+            out.weight.requires_grad_(False)
+        print("  [OK] Embeddings frozen (FREEZE_EMBEDDINGS=1)")
+
+    if hasattr(model, "config"):
+        model.config.use_cache = False  # no KV cache needed while training
 
     total_params = sum(p.numel() for p in model.parameters())
-    print(f"  Total parameters: {total_params:,}")
+    trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
+    print(f"  Parameters: {total_params:,} total | {trainable:,} trainable")
 
-    # 4. Tokenizer — prefer the copy saved in the checkpoint (no Hub call); else Qwen Hub.
-    hf_token = os.getenv("HF_TOKEN")
-    local_tok = os.path.join(checkpoint_path, "tokenizer_config.json")
-    if os.path.exists(local_tok):
-        tok_source = checkpoint_path
-        print(f"  Loading tokenizer from local checkpoint {checkpoint_path}...")
-    else:
-        tok_source = tokenizer_id
-        print(f"  Loading tokenizer from {tokenizer_id}...")
+    # 5. Tokenizer — from the checkpoint when resuming (no Hub call), else from the base.
+    tok_source = checkpoint_path if model_loaded else os.getenv("TOKENIZER_ID", base_model)
+    if not os.path.exists(os.path.join(tok_source, "tokenizer_config.json")) and model_loaded:
+        tok_source = os.getenv("TOKENIZER_ID", base_model)
+    print(f"  Loading tokenizer from {tok_source}...")
 
     def _build_tokenizer(offline: bool):
         kwargs = {"local_files_only": offline}
@@ -283,10 +304,24 @@ def main():
     if tokenizer.pad_token_id is None:
         tokenizer.pad_token_id = tokenizer.eos_token_id
 
-    # 5. Data pipeline
-    block_size = int(os.getenv("BLOCK_SIZE", "64"))
-    batch_size = int(os.getenv("BATCH_SIZE", "2"))
+    # 6. Data pipeline + training configuration
+    block_size = int(os.getenv("BLOCK_SIZE", "256"))
+    batch_size = int(os.getenv("BATCH_SIZE", "1"))
     max_bytes = int(os.getenv("MAX_BYTES", str(15 * 1024 * 1024)))
+    max_steps = int(os.getenv("MAX_STEPS", "50"))
+    train_config = TrainingConfig(
+        batch_size=batch_size,
+        gradient_accumulation_steps=int(os.getenv("GRAD_ACCUM", "8")),
+        max_steps=max_steps,
+        total_steps=int(os.getenv("TOTAL_STEPS", "100000")),
+        learning_rate=float(os.getenv("LEARNING_RATE", "3e-5")),
+        output_dir=checkpoint_path,
+        save_steps=int(os.getenv("SAVE_STEPS", "50")),
+        log_steps=int(os.getenv("LOG_STEPS", "5")),
+        use_ewc=os.getenv("USE_EWC", "1") == "1",
+        ewc_lambda=float(os.getenv("EWC_LAMBDA", "200.0")),
+        ewc_samples=int(os.getenv("EWC_SAMPLES", "20")),
+    )
     dataloader = create_dataloader(
         tokenizer,
         batch_size=batch_size,
@@ -295,108 +330,55 @@ def main():
         max_bytes=max_bytes,
     )
 
-    # 6. Training configuration
-    max_steps = int(os.getenv("MAX_STEPS", "50"))
-    total_steps = int(os.getenv("TOTAL_STEPS", "100000"))
-    train_config = TrainingConfig(
-        batch_size=batch_size,
-        gradient_accumulation_steps=int(os.getenv("GRAD_ACCUM", "4")),
-        max_steps=max_steps,
-        total_steps=total_steps,
-        learning_rate=float(os.getenv("LEARNING_RATE", "5e-5")),
-        output_dir=checkpoint_path,
-        save_steps=int(os.getenv("SAVE_STEPS", "50")),
-        log_steps=int(os.getenv("LOG_STEPS", "5")),
-        use_ewc=os.getenv("USE_EWC", "1") == "1",
-        ewc_lambda=float(os.getenv("EWC_LAMBDA", "500.0")),
-        ewc_samples=int(os.getenv("EWC_SAMPLES", "50")),
-    )
-
-    # 7. Create trainer & load state
-    print("  [DEBUG] Initializing MeridianTrainer...")
+    # 7. Trainer (+ restore step counter when resuming the same base)
     trainer = MeridianTrainer(model, dataloader, train_config)
-
     initial_global_step = 0
-    if model_loaded:
-        print(f"  [DEBUG] Restoration: Attempting to load trainer state from {checkpoint_path}...")
-        success = trainer.load_checkpoint(checkpoint_path)
-        if success:
-            initial_global_step = trainer.global_step
-            print(f"  [OK] Trainer state restored (global step {initial_global_step})")
-        else:
-            print(f"  [DEBUG] Restoration: No trainer state found in {checkpoint_path}.")
-
-    # 8. Train!
-    # 8. Single Training Run
-    for run_count in range(1, 2):
-        print(f"\n{'='*20} STARTING TRAINING RUN #{run_count} {'='*20}")
-        print(f"  Start Time: {time.strftime('%Y-%m-%d %H:%M:%S')}")
-
-        # Fresh dataloader with current state
-        dataloader = create_dataloader(
-            tokenizer,
-            batch_size=batch_size,
-            block_size=block_size,
-            skip_items=processed_items,
-            max_bytes=max_bytes,
-        )
-        trainer.dataloader = dataloader  # Update trainer's dataloader
-
-        try:
-            trainer.train()
-        except KeyboardInterrupt:
-            print("\n  Training interrupted by user.")
-            break
-        except Exception as e:
-            print(f"\n  ERROR during training: {e}")
-            traceback.print_exc()
-
-        # Save checkpoint (SKIPPING OPTIMIZER for fast tests)
-        print(f"\n  Saving checkpoint to {checkpoint_path}...")
-        trainer.save_checkpoint(checkpoint_path, skip_optimizer=True)
-
-        if tokenizer:
-            tokenizer.save_pretrained(checkpoint_path)
-            # Fix: transformers saves extra_special_tokens as a list on Qwen2 tokenizers,
-            # but the spec requires a dict. Patch the saved file to prevent load errors.
-            _tok_cfg_path = os.path.join(checkpoint_path, "tokenizer_config.json")
-            if os.path.exists(_tok_cfg_path):
-                import json as _json
-
-                with open(_tok_cfg_path) as _f:
-                    _tok_cfg = _json.load(_f)
-                if isinstance(_tok_cfg.get("extra_special_tokens"), list):
-                    _tok_cfg["extra_special_tokens"] = {}
-                    with open(_tok_cfg_path, "w") as _f:
-                        _json.dump(_tok_cfg, _f, indent=2)
-                    print("  [FIX] Patched tokenizer_config.json extra_special_tokens list -> dict")
-
-        # Update dataset state
-        if hasattr(trainer, "processed_batches"):
-            batches_processed = trainer.processed_batches
-        else:
-            batches_processed = (
-                trainer.global_step - initial_global_step
-            ) * train_config.gradient_accumulation_steps
-
-        items_processed = batches_processed * train_config.batch_size
-        processed_items += items_processed  # Update for next loop
-
-        print(f"\n  [INFO] Successfully processed {items_processed:,} data items in this run.")
-        print(
-            f"  [INFO] Advancing global dataset index to {processed_items:,} for the next training session."
-        )
-
-        for sp in [state_path, os.path.join(checkpoint_path, "dataset_state.json")]:
-            with open(sp, "w") as f:
-                json.dump({"processed_items": processed_items}, f)
-
-        print(f"  [OK] Dataset state saved (total processed: {processed_items:,})")
-
-        # Update initial global step for next iteration calculation if needed
+    if model_loaded and trainer.load_checkpoint(checkpoint_path):
         initial_global_step = trainer.global_step
+        print(f"  [OK] Trainer state restored (global step {initial_global_step})")
 
-        print(f"\n  TRAINING RUN #{run_count} COMPLETE.")
+    # 8. Train
+    print(f"\n{'=' * 20} STARTING TRAINING RUN {'=' * 20}")
+    print(f"  Start Time: {time.strftime('%Y-%m-%d %H:%M:%S')}")
+    try:
+        trainer.train()
+    except KeyboardInterrupt:
+        print("\n  Training interrupted.")
+    except Exception as e:
+        print(f"\n  ERROR during training: {e}")
+        traceback.print_exc()
+
+    # 9. Save weights, tokenizer, base-model marker, dataset cursor
+    print(f"\n  Saving checkpoint to {checkpoint_path}...")
+    trainer.save_checkpoint(checkpoint_path, skip_optimizer=True)
+    tokenizer.save_pretrained(checkpoint_path)
+    # transformers saves extra_special_tokens as a list on Qwen tokenizers, but the spec
+    # requires a dict. Patch the saved file to prevent load errors.
+    tok_cfg_path = os.path.join(checkpoint_path, "tokenizer_config.json")
+    if os.path.exists(tok_cfg_path):
+        with open(tok_cfg_path) as f:
+            tok_cfg = json.load(f)
+        if isinstance(tok_cfg.get("extra_special_tokens"), list):
+            tok_cfg["extra_special_tokens"] = {}
+            with open(tok_cfg_path, "w") as f:
+                json.dump(tok_cfg, f, indent=2)
+            print("  [FIX] Patched tokenizer_config.json extra_special_tokens list -> dict")
+    with open(os.path.join(checkpoint_path, META_FILE), "w") as f:
+        json.dump({"base_model": base_model, "dtype": str(dtype).replace("torch.", "")}, f)
+
+    items_processed = (
+        (trainer.global_step - initial_global_step)
+        * train_config.gradient_accumulation_steps
+        * train_config.batch_size
+    )
+    processed_items += items_processed
+    print(f"\n  [INFO] Processed {items_processed:,} data items in this run.")
+    print(f"  [INFO] Advancing global dataset index to {processed_items:,}.")
+    for sp in [state_path, os.path.join(checkpoint_path, "dataset_state.json")]:
+        with open(sp, "w") as f:
+            json.dump({"processed_items": processed_items}, f)
+    print(f"  [OK] Dataset state saved (total processed: {processed_items:,})")
+    print("\n  TRAINING RUN COMPLETE.")
 
 
 if __name__ == "__main__":

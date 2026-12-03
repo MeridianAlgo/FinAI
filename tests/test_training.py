@@ -97,3 +97,92 @@ class TestEWC:
         ewc2 = ElasticWeightConsolidation(model)
         ewc2.load(path)
         assert ewc2._initialized
+
+
+class _ToyTokenizer:
+    """Whitespace tokenizer whose pad id equals its EOS id, like Qwen's."""
+
+    eos_token = "<eos>"
+    eos_token_id = 0
+    pad_token_id = 0
+
+    def __call__(self, text, add_special_tokens=False):
+        vocab = {"<eos>": 0}
+        ids = []
+        for word in text.replace("<eos>", " <eos> ").split():
+            ids.append(vocab.get(word, 1 + (sum(map(ord, word)) % 400)))
+        return {"input_ids": ids}
+
+
+class TestPipelineLabels:
+    def _pipeline(self, monkeypatch, loss_on_prompt="0", block_size=64):
+        from meridian.data.pipeline import FinanceDataPipeline
+
+        monkeypatch.setenv("LOSS_ON_PROMPT", loss_on_prompt)
+        return FinanceDataPipeline(_ToyTokenizer(), block_size=block_size)
+
+    def test_eos_is_trained_and_prompt_is_masked(self, monkeypatch):
+        pipe = self._pipeline(monkeypatch)
+        spec = {"instruction_field": "q", "text_field": "a"}
+        prompt, completion = pipe._format_parts({"q": "what is beta", "a": "market risk"}, spec)
+        ex = pipe.encode_example(prompt, completion)
+        n_prompt = len(_ToyTokenizer()(prompt)["input_ids"])
+
+        assert (ex["labels"][:n_prompt] == -100).all()
+        # The final token is EOS (id 0 == pad id) and must be supervised and attended.
+        assert ex["input_ids"][-1].item() == 0
+        assert ex["labels"][-1].item() == 0
+        assert ex["attention_mask"].all()
+
+    def test_loss_on_prompt_flag(self, monkeypatch):
+        pipe = self._pipeline(monkeypatch, loss_on_prompt="1")
+        ex = pipe.encode_example("### Instruction:\nq\n\n### Response:\n", "a <eos>")
+        assert (ex["labels"] != -100).all()
+
+    def test_unlabeled_template_item_is_dropped(self, monkeypatch):
+        pipe = self._pipeline(monkeypatch)
+        spec = {"text_field": "t", "label_field": "y", "prompt_template": "Classify: {text}"}
+        assert pipe._format_parts({"t": "stocks rose"}, spec) == ("", "")
+
+    def test_prompt_filling_block_yields_nothing(self, monkeypatch):
+        pipe = self._pipeline(monkeypatch, block_size=4)
+        assert pipe.encode_example("a b c d e f", "answer <eos>") is None
+
+    def test_collate_keeps_eos_attention(self, monkeypatch):
+        from meridian.data.pipeline import create_dataloader
+
+        tok = _ToyTokenizer()
+        dl = create_dataloader(tok, batch_size=2, block_size=64)
+        short = {
+            "input_ids": torch.tensor([5, 6, 0]),
+            "attention_mask": torch.ones(3, dtype=torch.long),
+            "labels": torch.tensor([-100, 6, 0]),
+        }
+        long = {
+            "input_ids": torch.tensor([5, 6, 7, 8, 9, 0]),
+            "attention_mask": torch.ones(6, dtype=torch.long),
+            "labels": torch.tensor([5, 6, 7, 8, 9, 0]),
+        }
+        batch = dl.collate_fn([short, long])
+        # Real EOS at position 2 stays attended; padding after it does not.
+        assert batch["attention_mask"][0, 2].item() == 1
+        assert batch["attention_mask"][0, 3:].sum().item() == 0
+        assert (batch["labels"][0, 3:] == -100).all()
+
+
+class TestTimeBudget:
+    def test_budget_stops_training_early(self, small_setup, tmp_path, monkeypatch):
+        model, dataloader, _ = small_setup
+        monkeypatch.setenv("TRAIN_TIME_BUDGET_MIN", "0.0001")  # ~6 ms
+        cfg = TrainingConfig(
+            batch_size=2,
+            gradient_accumulation_steps=1,
+            max_steps=500,
+            total_steps=500,
+            output_dir=str(tmp_path),
+            save_steps=1000,
+            use_ewc=False,
+        )
+        trainer = MeridianTrainer(model, dataloader, cfg)
+        trainer.train()
+        assert trainer.run_step < 500

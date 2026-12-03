@@ -1,142 +1,85 @@
 # Meridian.AI Architecture
 
-## Overview
+Meridian.AI is a pretrained base model plus a continual-training system around it. There
+is no custom network architecture. Earlier docs described a from-scratch Sparse-MoE model
+in `meridian/model/`; it was never the deployed model, and it was removed in commit
+`d17560d1`. A from-scratch track is still planned separately in
+[BASE_MODEL_PLAN.md](BASE_MODEL_PLAN.md).
 
-Meridian.AI combines two components:
+## The model: Qwen3-0.6B-Base
 
-1. **Training backbone**: `Qwen/Qwen2.5-0.5B` — a pretrained 0.5B-parameter Qwen2 model that is continuously fine-tuned via the hourly CI pipeline.
-
-2. **Custom research module** (`meridian/`): A from-scratch Sparse MoE Transformer (`MeridianForCausalLM`) used in smoke tests, architecture experiments, and as a reference implementation for the design choices applied to the Qwen backbone.
-
----
-
-## Specifications
-
-| Component | Value |
+| Specification | Value |
 |:---|:---|
-| Training base | Qwen2.5-0.5B |
-| Custom arch type | Sparse Mixture-of-Experts Transformer |
-| Layers | 14 (alternating Dense ↔ MoE, `moe_layer_frequency=2`) |
-| Attention | Grouped Query Attention (GQA) — 12 Q heads, 4 KV heads |
-| Head dimension | 64 (hidden_size / num_attention_heads = 768 / 12) |
-| KV groups | 3 Q heads per KV head |
-| Position encoding | Rotary Position Embeddings (RoPE, theta=500,000) |
-| Feed-forward | SwiGLU |
-| Normalization | RMSNorm (eps=1e-6) |
-| Vocabulary | 151,665 tokens (Qwen2.5 tokenizer) |
-| Context window | 2,048 tokens |
-| MoE experts/layer | 8 total, top-2 active per token |
-| MoE expert FFN size | 896 (intermediate_size / 2) |
-| Dense FFN size | 1,792 (≈2.3× hidden_size, SwiGLU ratio) |
-| Router aux loss | 0.01 × Switch-style load-balancing loss |
-| Weight tying | lm_head ↔ embed_tokens (saves ~116M params) |
-| Numeracy encoding | 64-dim learned magnitude embeddings |
-| Continual learning | Elastic Weight Consolidation (EWC) |
+| Base checkpoint | [`Qwen/Qwen3-0.6B-Base`](https://huggingface.co/Qwen/Qwen3-0.6B-Base) |
+| Class | `Qwen3ForCausalLM` (stock `transformers`, no remote code) |
+| Parameters | 596M total, 440M excluding embeddings |
+| Layers | 28 decoder blocks, pre-norm (RMSNorm) |
+| Hidden size / FFN | 1,024 / 3,072 (SwiGLU) |
+| Attention | GQA: 16 query heads, 8 KV heads, head dim 128, QK-norm |
+| Position encoding | RoPE, θ = 1,000,000 |
+| Context | 32,768 tokens (trained at 256 in Meridian) |
+| Vocabulary | 151,936 (byte-level BPE), embeddings tied to the LM head |
+| Pretraining | ~36T tokens, 119 languages (per Qwen) |
 
----
+Why this base, over the previous Qwen2.5-0.5B and the newer Qwen3.5-0.8B: see the
+[README](../README.md#whats-new-in-v110). In short: it is stronger than Qwen2.5 at the same
+size, it stays a plain dense transformer (efficient CPU training, unlike Qwen3.5's linear
+attention), and it is the family Windows ML compiles for the Snapdragon NPU.
 
-## Component Deep Dive
+## What training changes
 
-### RMSNorm
-
-Root Mean Square Layer Normalization. Faster than standard LayerNorm because it omits the mean-centering step. Computation is cast to float32 for stability, then cast back.
+Of the 596M parameters, **440M are trained**: all attention, MLP and norm weights. The tied
+embedding / LM-head matrix is frozen (`FREEZE_EMBEDDINGS=1`). On top of the language-model
+loss, Elastic Weight Consolidation adds
 
 ```
-RMSNorm(x) = x / sqrt(mean(x²) + ε) × weight
+L_EWC = (λ / 2) · Σ_i F_i · (θ_i − θ*_i)²
 ```
 
-### Rotary Position Embeddings (RoPE)
+over the 8% of weights with the highest diagonal Fisher information `F_i` from the previous
+run. `θ*` are their values at the end of that run, and `λ = 200`. The EWC gradient is
+applied directly to `.grad` instead of through autograd, which avoids building a graph over
+hundreds of millions of parameters.
 
-RoPE encodes position by rotating query/key vectors in complex space. Unlike learned absolute embeddings, RoPE generalizes naturally to lengths beyond training. We use `theta=500,000` (same as Qwen2.5) for extended context support.
-
-Caching: cos/sin tables are computed once per sequence length and cached. On KV-cache decode steps (single-token forward), only the last position's cos/sin slice is applied.
-
-### Grouped Query Attention (GQA)
-
-Standard multi-head attention (MHA) has `num_heads` independent KV heads. GQA shares KV heads across groups of Q heads:
-
-- 12 Q heads, 4 KV heads → each KV head serves 3 Q heads
-- KV cache is 3× smaller than MHA
-- Attention computation is identical to MHA after KV expansion
-
-### SwiGLU
+## System components
 
 ```
-SwiGLU(x) = down_proj(SiLU(gate_proj(x)) × up_proj(x))
+            ┌──────────────── GitHub Actions (hourly, CPU) ────────────────┐
+ HF Hub ───►│ train.py                                                     │───► HF Hub
+ checkpoint │  ├─ base-model check (meridian_meta.json) → resume / switch  │  checkpoint
+            │  ├─ meridian/data/pipeline.py  25 streams → (prompt, answer) │
+            │  ├─ meridian/training/trainer.py  Adafactor, budget, guards  │
+            │  └─ meridian/training/ewc.py      Fisher → ewc_state.pt      │
+            └──────────────────────────────────────────────────────────────┘
+                                         │ checkpoint
+                                         ▼
+            ┌────────────────── Snapdragon X laptop ───────────────────────┐
+            │ scripts/npu_export.py  winml build → w8a16 QNN bundle        │
+            │ scripts/npu_chat.py    onnxruntime-genai + QNN → Hexagon NPU │
+            └──────────────────────────────────────────────────────────────┘
 ```
 
-Gate projection controls information flow multiplicatively. SiLU (Sigmoid Linear Unit) is smoother than ReLU. The two-branch design improves representation capacity per parameter versus standard FFN.
-
-### Sparse Mixture-of-Experts (SMoE)
-
-Every other layer (layers 1, 3, 5, …, 13) replaces the dense SwiGLU FFN with a MoE layer:
-
-```
-Expert router: linear(hidden_size → num_experts)
-         ↓
-Top-2 softmax probabilities selected per token
-         ↓
-2 experts run; outputs weighted by router probs
-         ↓
-Load-balancing loss: num_experts × Σ(f_e × P_e)
-```
-
-Where:
-- `f_e` = fraction of tokens routed to expert `e` (first-choice only)
-- `P_e` = mean softmax probability assigned to expert `e`
-
-This auxiliary loss (scaled by `router_aux_loss_coef=0.01`) discourages all tokens collapsing to a single expert.
-
-**Efficiency**: Experts are batched by assignment — each expert runs a single forward pass over all tokens assigned to it. Index mapping uses `torch.searchsorted` (O(log n)) rather than Python dict lookups.
-
-### Financial Numeracy Encoding
-
-A learned 64-dimensional embedding for numeric magnitude, added to the token embedding layer with a scale factor of 0.05. The embedding is indexed by `input_id % 32` — a heuristic bucket that groups token IDs by modulo position.
-
-> **Known Limitation (v6.0.0 target):** The current `input_id % 32` heuristic has no relationship to actual numeric magnitude — token ID 1234 modulo 32 = 18, which has nothing to do with whether token 1234 decodes to "100" or "0.001". A proper implementation would detect digit tokens in the vocabulary and assign magnitude buckets based on the decoded numeric value. This is tracked as a v6 improvement.
-
-This provides some additional representational capacity for tokens in structured numeric positions, but does not yet capture true financial magnitude signals.
-
-### Elastic Weight Consolidation (EWC)
-
-After each training run, EWC estimates which model parameters were most important for previously learned tasks using the diagonal Fisher Information Matrix:
-
-```
-Fisher(θ)_i ≈ E[( ∂ log p(y|x,θ) / ∂θ_i )²]
-```
-
-Estimated by averaging squared gradients over `EWC_SAMPLES` batches.
-
-On subsequent runs, a penalty is added to the loss:
-
-```
-L_EWC = λ/2 × Σ_i  F_i × (θ_i - θ*_i)²
-```
-
-Where `θ*` are the parameter values from the previous run. This penalizes large changes to parameters with high Fisher values — preserving past knowledge.
-
-**Memory optimization**: EWC gradients are applied manually (not via autograd graph) to avoid building a massive computation graph over the full parameter set. Only parameters with `Fisher > threshold` are stored, reducing EWC state size by ~40–60%.
-
----
-
-## Weight Initialization
-
-- **Linear layers**: Normal distribution, σ = `initializer_range` (default 0.02)
-- **Residual-path linear layers** (o_proj, down_proj): σ = `initializer_range / sqrt(2 × num_layers)` — scaled down to prevent gradient explosion at initialization with deep residuals
-- **Embeddings**: Normal distribution, σ = `initializer_range`; padding index zeroed
-
----
-
-## Parameter Count Breakdown
-
-| Module | Parameters |
+| Module | Role |
 |:---|:---|
-| embed_tokens | 116.5M (151,665 × 768) |
-| 7 dense layers × SwiGLU | 7 × (768×1792×3) = 28.9M |
-| 7 MoE layers × 8 experts | 7 × 8 × (768×896×3) = 14.5M |
-| 14 attention layers | 14 × (768×768×4) ≈ 33.2M |
-| 14 × 2 RMSNorm | ~0.02M |
-| NumeracyEncoder | ~0.05M |
-| lm_head | tied to embed_tokens |
-| **Total (with ties)** | **~479M** |
-| **Unique (no ties)** | **~283M** |
+| `train.py` | Orchestration: base check, model setup, data, trainer, save, cursor |
+| `meridian/data/pipeline.py` | Streaming curriculum, prompt/answer split, label + mask construction |
+| `meridian/data/corpus.py` | Pre-tokenized `uint16` corpus builder (from-scratch track) |
+| `meridian/training/trainer.py` | Training loop, LR schedule, RAM guards, time budget, Comet |
+| `meridian/training/ewc.py` | Fisher estimation, top-k pruning, penalty + gradient |
+| `meridian/finance_qa.py` | 24-question finance probe, shared by CPU and NPU eval |
+| `meridian/model/__init__.py` | `build_smoke_model()`: tiny Qwen-family model for tests |
+
+## Checkpoint layout
+
+```
+checkpoint/
+├── model.safetensors       # weights (fp32)
+├── config.json             # Qwen3 config
+├── generation_config.json
+├── tokenizer.json, tokenizer_config.json, ...
+├── meridian_meta.json      # {"base_model": "...", "dtype": "float32"}
+├── trainer_state.pt        # global_step, best_loss
+├── ewc_state.pt            # Fisher top-k + anchor values
+├── dataset_state.json      # data-stream cursor (also committed to git)
+└── comet_experiment.json   # continuous Comet experiment key
+```

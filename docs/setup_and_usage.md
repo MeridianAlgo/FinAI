@@ -2,11 +2,11 @@
 
 ## Requirements
 
-- Python 3.10 or higher
-- ~2 GB disk (for model weights from HuggingFace)
-- ~4 GB RAM minimum for inference; 8+ GB recommended for training
-
----
+- Python 3.10+
+- ~3 GB disk for the model (fp32 safetensors)
+- For training: a CUDA GPU or a fast x86 CPU. The production pipeline trains on GitHub
+  Actions; see [training_pipeline.md](training_pipeline.md).
+- For NPU inference: a Snapdragon X Elite / X Plus laptop; see [npu.md](npu.md).
 
 ## Installation
 
@@ -16,206 +16,118 @@ cd FinAI
 pip install -r requirements.txt
 ```
 
-### Verify Installation
+`transformers>=5.0` is required: it ships the Qwen3 architecture and the `dtype=` argument
+used throughout. If `import transformers` fails with a `huggingface-hub` version error,
+upgrade it: `pip install -U "transformers>=5.0"`.
 
-Run the smoke test — no downloads required, runs a tiny in-memory model:
+Verify the plumbing (tiny random model, no downloads):
 
 ```bash
-SMOKE_TEST=1 FAST_MODE=1 python train.py
+SMOKE_TEST=1 python train.py      # -> [OK] Smoke test passed!
+pytest tests/ -q
 ```
-
-Expected: `[OK] Smoke test passed!`
-
----
 
 ## Inference
 
-### Option 1: From HuggingFace Hub (Recommended)
-
-The latest trained checkpoint is always at `meridianal/FinAI` on HuggingFace.
+### From the Hub
 
 ```python
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
-repo_id = "meridianal/FinAI"
-
-tokenizer = AutoTokenizer.from_pretrained(repo_id, subfolder="checkpoint")
-model = AutoModelForCausalLM.from_pretrained(
-    repo_id,
-    subfolder="checkpoint",
-    # trust_remote_code=True is NOT needed — this is standard Qwen2, not a custom arch
-    torch_dtype=torch.float32,
-    low_cpu_mem_usage=True,
-)
+repo, sub = "meridianal/FinAI", "checkpoint"
+tokenizer = AutoTokenizer.from_pretrained(repo, subfolder=sub)
+model = AutoModelForCausalLM.from_pretrained(repo, subfolder=sub, dtype=torch.float32)
 model.eval()
 ```
 
-### Option 2: From Local Checkpoint
+### From a local copy
 
-After running `python train.py` locally, load from `./checkpoint`:
+```bash
+python scripts/download_and_save_hf.py     # -> ./checkpoint (CHECKPOINT_PATH)
+```
 
 ```python
-from transformers import AutoModelForCausalLM, AutoTokenizer
-
 tokenizer = AutoTokenizer.from_pretrained("./checkpoint")
 model = AutoModelForCausalLM.from_pretrained("./checkpoint")
-model.eval()
 ```
 
-### Generating Text
-
-Use the `### Instruction: / ### Response:` format that matches the training data:
+### Prompt format and generation
 
 ```python
-prompt = """### Instruction:
-What does the price-to-earnings ratio tell an investor?
-
-### Response:
-"""
-
+prompt = "### Instruction:\nWhat is a yield curve inversion?\n\n### Response:\n"
 inputs = tokenizer(prompt, return_tensors="pt")
-
 with torch.no_grad():
-    output = model.generate(
+    out = model.generate(
         **inputs,
         max_new_tokens=200,
-        do_sample=True,
-        temperature=0.8,
-        top_p=0.92,
-        repetition_penalty=1.3,
-        no_repeat_ngram_size=3,
-        pad_token_id=tokenizer.pad_token_id,
+        do_sample=False,            # or do_sample=True, temperature=0.7, top_p=0.9
+        repetition_penalty=1.1,
         eos_token_id=tokenizer.eos_token_id,
+        pad_token_id=tokenizer.pad_token_id,
     )
-
-response = tokenizer.decode(output[0], skip_special_tokens=True)
-print(response)
+print(tokenizer.decode(out[0][inputs["input_ids"].shape[1]:], skip_special_tokens=True))
 ```
 
-### Recommended Generation Parameters
-
-| Parameter | Value | Purpose |
+| Parameter | Recommended | Notes |
 |:---|:---|:---|
-| `temperature` | 0.7–0.9 | Controls randomness. Lower = more deterministic. |
-| `top_p` | 0.90–0.95 | Nucleus sampling cutoff. |
-| `repetition_penalty` | 1.2–1.4 | Discourages repeated phrases. |
-| `no_repeat_ngram_size` | 3 | Hard block on 3-gram repeats. |
-| `max_new_tokens` | 150–300 | Token budget for the response. |
+| `do_sample` | `False` for facts | Greedy is reproducible; sample for prose |
+| `temperature` / `top_p` | 0.7 / 0.9 | Only with `do_sample=True` |
+| `repetition_penalty` | 1.1 | Pre-v1.1.0 checkpoints needed 1.3 + `no_repeat_ngram_size=3` because they never learned EOS |
+| `max_new_tokens` | 100–300 | |
 
----
+### On the Snapdragon NPU
 
-## Local Training
-
-### Full Training Run
-
-```bash
-export HF_TOKEN=your_huggingface_token
-python train.py
+```powershell
+python scripts\npu_export.py --from-hub    # once per checkpoint (x64 build venv)
+python scripts\npu_chat.py                 # ARM64 runtime venv
 ```
 
-This will:
-1. Pull the latest checkpoint from `meridianal/FinAI` on HuggingFace
-2. Load Qwen2.5-0.5B (or resume from checkpoint if architecture matches)
-3. Stream financial datasets and train for 150 steps (CI default)
-4. Save the checkpoint locally and upload back to HuggingFace
+Full setup: [npu.md](npu.md).
 
-### Training Without HuggingFace
-
-Skip the checkpoint sync and train offline:
+## Training locally
 
 ```bash
-# No HF_TOKEN needed — starts fresh from Qwen2.5-0.5B
-MAX_STEPS=50 python train.py
+FAST_MODE=1 python train.py                      # real model, 5 steps, tiny blocks
+HF_TOKEN=hf_... python train.py                  # full run with CI-like defaults
+BASE_MODEL=Qwen/Qwen3-1.7B-Base python train.py  # try another base (forces a base switch)
 ```
 
-Model weights are still downloaded from HuggingFace on first run (Qwen2.5-0.5B base). Use `--local-files-only` via `TRANSFORMERS_OFFLINE=1` if working fully offline with a pre-cached model.
+`train.py` resumes `./checkpoint` if it was trained from `BASE_MODEL`, and otherwise starts
+from the base model. Every variable is documented in
+[training_pipeline.md](training_pipeline.md#environment-variables).
 
-### Fast Debug Mode
-
-Minimal settings for rapid local testing (no dataset streaming, tiny sequences):
+## Evaluation
 
 ```bash
-FAST_MODE=1 python train.py
+python scripts/evaluate_model.py                 # checkpoint vs base: perplexity, generation, finance QA
+SKIP_BASE=1 python scripts/evaluate_model.py     # checkpoint only
+python scripts/npu_chat.py --eval                # finance QA on the NPU
 ```
 
-This sets: `USE_LIGHT_DATASETS=1`, `MAX_STEPS=5`, `BATCH_SIZE=1`, `GRAD_ACCUM=1`, `BLOCK_SIZE=32`, `USE_EWC=0`.
+## Scripts
 
-### Custom Configuration
-
-```bash
-MAX_STEPS=300 \
-BATCH_SIZE=1 \
-GRAD_ACCUM=4 \
-LEARNING_RATE=3e-5 \
-BLOCK_SIZE=512 \
-USE_EWC=1 \
-python train.py
-```
-
----
-
-## Running Tests
-
-```bash
-# All tests
-pytest tests/ -v
-
-# Just model architecture tests
-pytest tests/test_model.py -v
-
-# Just trainer tests
-pytest tests/test_training.py -v
-```
-
-Expected: all tests pass in ~30–60 seconds on CPU.
-
----
-
-## Diagnostic & Operational Scripts
-
-The `scripts/` directory holds operational and diagnostic tooling. The most useful ones:
-
-| Script | What It Does |
+| Script | Purpose |
 |:---|:---|
-| `seed_hf_repo.py` | Nuke & reseed the HuggingFace repo with a fresh Qwen2.5-0.5B (used by the CI seed job) |
-| `download_and_save_hf.py` | Download the latest checkpoint to a local directory |
-| `evaluate_model.py` | Perplexity + generation-quality evaluation |
-| `diagnose_and_test.py` | Full diagnostic report (download + test generation) |
-| `count_params.py` | Parameter counting utility |
+| `npu_export.py` | Compile a checkpoint into a Hexagon NPU bundle (Windows ML) |
+| `npu_chat.py` | Chat / finance-QA eval on the NPU; refuses to fall back to CPU |
+| `evaluate_model.py` | Perplexity, generation quality and finance QA vs the base model |
+| `seed_hf_repo.py` | Reseed the Hub checkpoint from `BASE_MODEL` (CI `force_seed`) |
+| `migrate_legacy_and_seed.py` | Copy the Hub checkpoint to `legacy/` and reseed |
+| `download_and_save_hf.py` | Download the Hub checkpoint locally |
+| `diagnose_and_test.py`, `hf_download_and_test.py`, `test_generation.py` | Diagnostics |
+| `benchmark_cpu.py` | Throughput sweep on the CI runner |
+| `build_tokenizer.py`, `build_shards.py`, `validate_datasets.py` | Corpus tooling (from-scratch track) |
+| `count_params.py`, `cleanup_hf_checkpoint.py`, `nuke_repo.py` | Maintenance |
 
-Run any script from the repo root, e.g.:
-
-```bash
-python scripts/download_and_save_hf.py
-python scripts/evaluate_model.py
-```
-
----
-
-## Environment Setup for Development
-
-For development with linting and formatting:
+## Development
 
 ```bash
-pip install -r requirements.txt
-pip install ruff black pytest pytest-cov
-
-# Format
-black .
-
-# Lint
-ruff check . --fix
-
-# Type check
-mypy meridian/ --ignore-missing-imports
-
-# Tests with coverage
-pytest tests/ --cov=meridian --cov-report=term-missing
+pip install pytest black ruff
+black . && ruff check . --fix
+pytest tests/ -q
 ```
-
----
 
 ## Disclaimer
 
-Meridian.AI is experimental research software. Do not use model outputs for real financial decisions. This is not financial advice.
+Research project. **Nothing generated by this model constitutes financial advice.**

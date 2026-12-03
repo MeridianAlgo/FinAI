@@ -11,9 +11,17 @@ on:
         type: boolean
         default: false
       max_steps:
-        description: 'Training steps per run (default: 150)'
+        description: 'Max optimizer steps per run (default: 80; the 60-min time budget usually stops first)'
         type: string
-        default: '150'
+        default: '80'
+      time_budget_min:
+        description: 'Training time budget in minutes (default: 60)'
+        type: string
+        default: '60'
+      dry_run:
+        description: 'Dry run: train with the real settings but skip the HF upload, git sync and failure issue'
+        type: boolean
+        default: false
 
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
@@ -45,7 +53,7 @@ jobs:
       - name: Nuke & Seed
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
-          TOKENIZER_ID: 'Qwen/Qwen2.5-0.5B'
+          BASE_MODEL: 'Qwen/Qwen3-0.6B-Base'
           PYTHONPATH: .
         run: python scripts/seed_hf_repo.py
 
@@ -91,9 +99,9 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ github.workspace }}/.hf_cache
-          key: hf-cache-qwen2.5-0.5b-v2-${{ github.run_id }}
+          key: hf-cache-qwen3-0.6b-v1-${{ github.run_id }}
           restore-keys: |
-            hf-cache-qwen2.5-0.5b-v2-
+            hf-cache-qwen3-0.6b-v1-
             hf-cache-
 
       - name: Install Dependencies
@@ -200,8 +208,14 @@ jobs:
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
           COMET_API_KEY: ${{ secrets.COMET_API_KEY }}
-          TOKENIZER_ID: 'Qwen/Qwen2.5-0.5B'
-          DTYPE: 'bfloat16'
+          # Base model. A checkpoint trained from a different base (the old Qwen2.5-0.5B
+          # one) is detected by train.py, retired, and training restarts from this base;
+          # the old weights stay in the HF repo's git history.
+          BASE_MODEL: 'Qwen/Qwen3-0.6B-Base'
+          # float32, NOT bfloat16: the runner's EPYC 7763 has no AVX512-BF16/AMX, so
+          # PyTorch emulates bf16 in software. Measured: bf16 = 1.0 tok/s, fp32 = 20x that
+          # (docs/benchmarks/2026-08-12-sweep-final.md). This one line was the bottleneck.
+          DTYPE: 'float32'
           SKIP_OPTIMIZER_SAVE: '1'
           HARD_RAM_GUARD: '1'
           # The real OOM cause was the data pipeline, not the model: 25 streaming datasets
@@ -216,23 +230,28 @@ jobs:
           # Streaming-shuffle look-ahead per dataset; small because ~25 run concurrently.
           SHUFFLE_BUFFER: '128'
           DEBUG_STEPS: '0'
-          MAX_STEPS: ${{ github.event.inputs.max_steps || '150' }}
+          MAX_STEPS: ${{ github.event.inputs.max_steps || '80' }}
+          # Stop cleanly at a step boundary after 60 min, then compute Fisher and save.
+          # The outer `timeout 4800` below is now only a last-resort backstop; before
+          # this budget existed, hitting it killed the process and lost the whole run.
+          TRAIN_TIME_BUDGET_MIN: ${{ github.event.inputs.time_budget_min || '60' }}
           TOTAL_STEPS: '100000'
-          # GRAD_ACCUM=2: effective batch size of 1 (accum=1 x batch=1) made every
-          # optimizer step a single-example update -> grad norms ~170, loss swinging
-          # 0.7<->3.6, which erodes base knowledge (QA fell below base Qwen). accum=4
-          # historically never committed a step before the RAM guard tripped, but that
-          # was WITH gradient checkpointing (~2x slower backward); checkpointing is now
-          # off, so accum=2 still commits ~20+ optimizer steps/run while halving the
-          # gradient noise. If a run shows "0 items trained" again, drop back to 1.
-          GRAD_ACCUM: '2'
+          # Effective batch 8 (1 x 8). Batch-1 updates (grad norms ~170, loss swinging
+          # 0.7<->3.6) were what eroded base knowledge. accum=2 was the most bf16 could
+          # afford; at fp32 speed, 8 micro-steps per update still commits ~60 steps/run.
+          GRAD_ACCUM: '8'
           BATCH_SIZE: '1'
-          LEARNING_RATE: '5e-5'
+          LEARNING_RATE: '3e-5'
           # Reduced 384 -> 256: activation memory scales with sequence length and is the
           # dominant term in the backward-pass peak on the CPU runner. 256 still gives the
           # model meaningful context while keeping peak RAM well under the 13GB hard cap.
           BLOCK_SIZE: '256'
           MAX_BYTES: '26214400'
+          # Loss on answers only (prompt tokens masked), and the tied embedding/LM-head
+          # matrix frozen: both cut drift away from the base model's knowledge, and
+          # freezing also saves ~0.6 GB of fp32 gradients plus a vocab-sized GEMM per step.
+          LOSS_ON_PROMPT: '0'
+          FREEZE_EMBEDDINGS: '1'
           USE_EWC: '1'
           # 75 -> 200: the model regressed below base Qwen on factual QA = catastrophic
           # forgetting winning. EWC only penalizes the top 8% of params by Fisher
@@ -292,7 +311,7 @@ jobs:
           exit 0
 
       - name: Auto-create issue on training failure
-        if: steps.training.outputs.train_failed == 'true'
+        if: steps.training.outputs.train_failed == 'true' && github.event.inputs.dry_run != 'true'
         env:
           GH_TOKEN: ${{ secrets.GH_PAT }}
         run: |
@@ -342,7 +361,7 @@ jobs:
           fi
 
       - name: Upload Checkpoint to HuggingFace
-        if: always()
+        if: always() && github.event.inputs.dry_run != 'true'
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
         run: |
@@ -451,7 +470,7 @@ jobs:
           "
 
       - name: Sync Dataset State
-        if: always()
+        if: always() && github.event.inputs.dry_run != 'true'
         env:
           GH_PAT: ${{ secrets.GH_PAT }}
         run: |

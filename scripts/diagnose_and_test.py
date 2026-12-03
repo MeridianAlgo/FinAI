@@ -103,8 +103,9 @@ def load_model(model_path):
         print(f"  [OK] Tokenizer loaded (vocab size: {tokenizer.vocab_size:,})")
     except Exception as e:
         print(f"  [WARN] Tokenizer load failed: {e}")
-        print("  Falling back to Qwen/Qwen2.5-0.5B tokenizer...")
-        tokenizer = AutoTokenizer.from_pretrained("Qwen/Qwen2.5-0.5B")
+        fallback = os.getenv("BASE_MODEL", "Qwen/Qwen3-0.6B-Base")
+        print(f"  Falling back to {fallback} tokenizer...")
+        tokenizer = AutoTokenizer.from_pretrained(fallback)
         if tokenizer.pad_token_id is None:
             tokenizer.pad_token_id = tokenizer.eos_token_id
 
@@ -330,7 +331,7 @@ def main():
         cfg = model.config
         print(f"  Model type:         {getattr(cfg, 'model_type', 'unknown')}")
         print(f"  Architecture class: {type(model).__name__}")
-        is_qwen = "qwen2" in str(getattr(cfg, "model_type", "")).lower()
+        is_qwen = "qwen" in str(getattr(cfg, "model_type", "")).lower()
         is_custom = "meridian" in str(getattr(cfg, "model_type", "")).lower()
         if is_qwen:
             print("  [!] This is a standard Qwen2 model — the custom SMoE arch was NOT used")

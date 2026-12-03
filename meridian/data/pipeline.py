@@ -25,7 +25,7 @@ from __future__ import annotations
 import os
 import random
 import time
-from typing import Iterator
+from typing import Iterator, Optional
 
 import torch
 
@@ -561,6 +561,10 @@ class FinanceDataPipeline:
         # full curriculum is still covered across hourly runs. 0 = no cap.
         self.max_heavy_concurrent = int(os.getenv("MAX_HEAVY_CONCURRENT", "1"))
         self.items_processed = 0
+        # Train on the answer only (standard SFT) unless LOSS_ON_PROMPT=1. Computing loss
+        # on the "### Instruction:" header and the question text spends gradient on
+        # memorising prompts, which is pure drift away from the base model's knowledge.
+        self.loss_on_prompt = os.getenv("LOSS_ON_PROMPT", "0") == "1"
         self.datasets = (
             self.LIGHT_DATASETS if int(os.getenv("USE_LIGHT_DATASETS", "0")) == 1 else self.DATASETS
         )
@@ -604,10 +608,17 @@ class FinanceDataPipeline:
                     return None
 
     def _format_text(self, item: dict, ds_config: dict) -> str:
-        """Format a dataset item into training text.
+        """Format a dataset item into a single training string (prompt + completion)."""
+        prompt, completion = self._format_parts(item, ds_config)
+        return prompt + completion
 
-        For instruction datasets, creates instruction-response format.
-        For plain text datasets, uses raw text.
+    def _format_parts(self, item: dict, ds_config: dict) -> tuple[str, str]:
+        """Split a dataset item into ``(prompt, completion)``.
+
+        Instruction datasets yield the ``### Instruction / ### Response`` header as the
+        prompt and the answer (plus EOS) as the completion, so the loss can be computed on
+        the answer only. Plain-text datasets yield ``("", text + eos)``: every token is
+        trained on. An empty completion means the item has nothing to learn from.
         """
         instruction = ""
         if ds_config.get("instruction_field") and ds_config["instruction_field"] in item:
@@ -631,15 +642,46 @@ class FinanceDataPipeline:
 
         if prompt_template and text:
             instr = prompt_template.format(text=text)
-            if label_value is not None and label_value != "":
-                return f"### Instruction:\n{instr}\n\n### Response:\n{label_value}{eos}"
-            return f"### Instruction:\n{instr}\n\n### Response:\n{eos}"
+            # A templated item with no label has no answer to learn: drop it rather than
+            # teaching the model to answer every classification prompt with an empty string.
+            if label_value is None or label_value == "":
+                return "", ""
+            return f"### Instruction:\n{instr}\n\n### Response:\n", f"{label_value}{eos}"
 
         if instruction and text:
-            return f"### Instruction:\n{instruction}\n\n### Response:\n{text}{eos}"
+            return f"### Instruction:\n{instruction}\n\n### Response:\n", f"{text}{eos}"
         if text:
-            return f"{text}{eos}"
-        return ""
+            return "", f"{text}{eos}"
+        return "", ""
+
+    def encode_example(self, prompt: str, completion: str) -> Optional[dict]:
+        """Tokenize one ``(prompt, completion)`` pair into an unpadded training example.
+
+        Labels are ``-100`` on prompt tokens (unless ``loss_on_prompt``), so the model is
+        graded only on what it should *say*. The attention mask and labels are built from
+        the real sequence length, never by comparing ids to ``pad_token_id``: Qwen's pad
+        token *is* its EOS token, so an id comparison would also mask every EOS and the
+        model would never learn to stop. Returns ``None`` if no token is supervised.
+        """
+        tok = self.tokenizer
+        prompt_ids = tok(prompt, add_special_tokens=False)["input_ids"] if prompt else []
+        completion_ids = tok(completion, add_special_tokens=False)["input_ids"]
+        ids = (prompt_ids + completion_ids)[: self.block_size]
+        n_prompt = min(len(prompt_ids), len(ids))
+        if not ids:
+            return None
+
+        input_ids = torch.tensor(ids, dtype=torch.long)
+        labels = input_ids.clone()
+        if not self.loss_on_prompt:
+            labels[:n_prompt] = -100
+        if int((labels != -100).sum()) == 0:
+            return None  # prompt filled the whole block; nothing left to learn
+        return {
+            "input_ids": input_ids,
+            "attention_mask": torch.ones_like(input_ids),
+            "labels": labels,
+        }
 
     def _select_datasets(self) -> list:
         """Return the datasets to stream this run, capping concurrent heavy ones.
@@ -721,49 +763,20 @@ class FinanceDataPipeline:
                 exhausted.add(stream_idx)
                 continue
 
-            text = self._format_text(item, ds_config)
-            if not text or not text.strip():
+            prompt, completion = self._format_parts(item, ds_config)
+            if not completion.strip():
                 continue
 
-            text_bytes = len(text.encode("utf-8"))
+            text_bytes = len((prompt + completion).encode("utf-8"))
             if total_bytes + text_bytes > self.max_bytes_per_run:
                 print(f"  [INFO] Byte limit reached ({total_bytes / 1e6:.1f}MB). Ending.")
                 return
 
-            # Tokenize
-            tokens = self.tokenizer(
-                text,
-                truncation=True,
-                max_length=self.block_size,
-                padding=False,
-                return_tensors="pt",
-            )
-
-            input_ids = tokens["input_ids"].squeeze(0)
-
-            pad_id = self.tokenizer.pad_token_id
-            if pad_id is None:
-                pad_id = 0
-
-            # Pad only up to the nearest multiple of 8 (less waste than max_length padding)
-            seq_len = int(input_ids.size(0))
-            pad_to = min(self.block_size, ((seq_len + 7) // 8) * 8)
-            if seq_len < pad_to:
-                input_ids = torch.nn.functional.pad(input_ids, (0, pad_to - seq_len), value=pad_id)
-
-            attention_mask = (input_ids != pad_id).long()
-            labels = input_ids.clone()
-
-            # Mask padding tokens in labels
-            if self.tokenizer.pad_token_id is not None:
-                labels[input_ids == self.tokenizer.pad_token_id] = -100
-
-            yield {
-                "input_ids": input_ids,
-                "attention_mask": attention_mask,
-                "labels": labels,
-                "processed_idx": self.skip_items + self.items_processed,
-            }
+            example = self.encode_example(prompt, completion)
+            if example is None:
+                continue
+            example["processed_idx"] = self.skip_items + self.items_processed
+            yield example
 
             total_bytes += text_bytes
             self.items_processed += 1
@@ -833,12 +846,15 @@ def create_dataloader(
         for ex in batch:
             ids = ex["input_ids"][:max_len]
             labels = ex["labels"][:max_len]
+            attn = ex.get("attention_mask")
+            attn = torch.ones_like(ids) if attn is None else attn[:max_len]
             pad_amt = max_len - int(ids.numel())
             if pad_amt > 0:
+                # Pad the mask with 0 by position: deriving it from `ids != pad_id` would
+                # also zero real EOS tokens, because Qwen's pad id equals its EOS id.
                 ids = torch.nn.functional.pad(ids, (0, pad_amt), value=pad_id)
                 labels = torch.nn.functional.pad(labels, (0, pad_amt), value=-100)
-
-            attn = (ids != pad_id).long()
+                attn = torch.nn.functional.pad(attn, (0, pad_amt), value=0)
 
             input_ids_out.append(ids)
             labels_out.append(labels)

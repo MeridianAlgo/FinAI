@@ -5,6 +5,12 @@
 checkpoints/
 /checkpoint/
 /checkpoint_trained/
+/checkpoint_retired/
+/npu_bundle/
+/npu_src/
+/npu_src_download/
+*.onnx
+*.onnx.data
 /model/
 checkpoint_test*/
 openmoe_base_snapshot/
