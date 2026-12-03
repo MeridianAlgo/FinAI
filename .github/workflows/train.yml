@@ -241,8 +241,8 @@ jobs:
           TOTAL_STEPS: '100000'
           # Effective batch 8 (1 x 8). Batch-1 updates (grad norms ~170, loss swinging
           # 0.7<->3.6) were what eroded base knowledge. accum=2 was the most bf16 could
-          # afford; at fp32 with prefetched data (measured 70 tok/s, ~16.7 s per step)
-          # a 60-min run commits ~200 steps.
+          # afford. At fp32 with prefetched data and 768-token blocks (measured 46 tok/s,
+          # ~54 s per step) a 60-min run commits ~68 steps; MAX_STEPS is an upper bound.
           GRAD_ACCUM: '8'
           BATCH_SIZE: '1'
           LEARNING_RATE: '3e-5'

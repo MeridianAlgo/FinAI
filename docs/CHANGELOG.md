@@ -12,6 +12,51 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+## [1.2.0] — 2026-12-03 — Newer datasets, 768-token examples, FinanceMTEB fixes
+
+### Changed — dataset mix
+
+Re-chosen from the Hub's 2025–26 releases by measuring candidates on shuffled samples
+(answer length in Qwen3 tokens, structure, licence). See
+[training_pipeline.md](training_pipeline.md#why-these-v120-december-2026) for the candidates
+that were rejected and why.
+
+| Dataset | Share | |
+|:---|---:|:---|
+| `Josephgflowers/Finance-Instruct-500k` (2025, Apache-2.0) | 57% | **new**: replaces finance-alpaca (2023) and Sujet (2024, included inside it) |
+| `HuggingFaceTB/smoltalk2` smol-magpie-ultra (2025, Apache-2.0) | 26% | **new**: replaces alpaca-cleaned (2023) and OpenMathInstruct-2 |
+| 7 FinanceMTEB labelled sets | 17% | kept, fixed (below) |
+
+Removed: fineweb-edu, FinGPT sentiment, nickmuchi/financial-classification, synthetic PII.
+9 datasets stream instead of 21, and none is "heavy".
+
+- **`BLOCK_SIZE` 256 → 768.** Modern instruction answers have a median of ~450 tokens: at
+  256, only 3% of Finance-Instruct-500k fit, so nearly every answer was cut off before its
+  EOS. At 768, 96% fit.
+- **`DROP_TRUNCATED=1`**: instruction examples that don't fit are skipped, not truncated, so
+  every trained answer ends with EOS (800/800 measured).
+- **Chat-format datasets** (`messages_field`): first user turn → first reply, `<think>`
+  stripped, tool-call rows skipped.
+
+### Fixed — FinanceMTEB
+
+- 12 of 19 entries had **never produced an example**. Some read a missing `text` column (it
+  is `sentence`). FinQA, TAT-QA, AlphaFin, FinTruthQA and TradeTheEvent are retrieval
+  qrels with no text.
+- **Scrambled labels.** A shared `{0: negative, 1: neutral, 2: positive}` map was applied to
+  sets whose codes differ: FinSent (`0` = neutral, `2` = negative) was fully inverted, and FiQA
+  taught every positive example as "neutral". ESG answered `3`, and FLS trained as
+  unlabelled text. All kept sets now use their `label_text` column. FOMC stance and FLS
+  train for the first time.
+
+### Verified on CI ([dry run 47149780926](https://github.com/MeridianAlgo/FinAI/actions/runs/47149780926))
+
+60-minute budget reached cleanly after 68 steps (168k tokens, **46 tok/s**). RAM was flat at
+**9.1–9.8 GB** with 0 throttles, data prefetch took 59 s, and Fisher and the save completed.
+Both smoke prompts passed.
+
+---
+
 ## [1.1.0] — 2026-12-02 — Qwen3 base, 20x faster training, NPU inference
 
 > **Breaking for the Hub checkpoint:** the first CI run on this version detects that

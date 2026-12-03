@@ -150,7 +150,7 @@ Every hour (GitHub Actions, ubuntu-latest: 4 vCPU EPYC, 16 GB RAM)
 Every run prints a header and a **cascade check** (the first batch's loss). Comet ML, if
 `COMET_API_KEY` is set, gets one continuous experiment across runs: `loss`, `perplexity`,
 `ewc_loss`, `lr`, `grad_norm` and **`tokens_per_sec`**. The old bf16 setup ran at 1.0 tok/s;
-the v1.1.0 dry run measured **70 tok/s** (~200 optimizer steps per 60-minute run, RAM flat at ~8 GB).
+v1.1.0 measured **70 tok/s** at 256-token examples. v1.2.0 trains on 768-token examples at **46 tok/s**: ~68 optimizer steps (~168k tokens) per 60-minute run, with RAM flat at ~9.5 GB.
 
 To test a config change without touching the live checkpoint, dispatch the workflow on a
 branch with `dry_run: true`; see [training_pipeline.md](docs/training_pipeline.md#dry-runs).

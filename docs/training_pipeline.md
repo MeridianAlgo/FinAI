@@ -212,8 +212,14 @@ checkpoint saved. `MALLOC_ARENA_MAX=2` limits glibc arena fragmentation.
 | v1.1.0, streaming live during training | 27 | Measured (dry run 1) |
 | v1.1.0: Qwen3-0.6B, fp32, embeddings frozen, accum 8, prefetched data | **70** | Measured (dry run 3, steady state) |
 
-That is ~16.7 s per optimizer step. 130 steps (148k tokens) took 36 minutes, so the
-60-minute budget commits ~200 steps, about 50x the tokens of a v1.0.x run.
+That is ~16.7 s per optimizer step. 130 steps (148k tokens) took 36 minutes.
+
+**v1.2.0, block 768** ([dry run](https://github.com/MeridianAlgo/FinAI/actions/runs/47149780926)):
+46 tok/s, because attention cost grows with length and more of each sequence is masked
+prompt. The 60-minute budget stopped training at 68 steps (544 examples, 168k tokens).
+RAM was flat at 9.1–9.8 GB, with no soft-cap throttling. `MAX_STEPS=200` is now just an
+upper bound: prefetching its 1,600 examples took 59 s, and the unused ones are fetched again
+next run because the cursor advances by examples trained.
 
 ---
 
