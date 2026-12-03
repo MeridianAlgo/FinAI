@@ -41,12 +41,14 @@ to keep what the base model already knows. The trained model runs locally on a
 | Change | Before | After | Why |
 |:---|:---|:---|:---|
 | Base model | Qwen2.5-0.5B | **Qwen3-0.6B-Base** | Stronger base at the same scale; has an NPU compile path |
-| Training dtype (CI) | bfloat16 | **float32** | The runner CPU has no bf16 hardware; emulated bf16 ran at **1.0 tok/s**, measured 20x slower than fp32 |
+| Training dtype (CI) | bfloat16 | **float32** | The runner CPU has no bf16 hardware: **1.0 → 27 tok/s** measured on CI |
 | Effective batch | 2 | **8** | Batch-1/2 updates were noisy enough (grad norm ~170) to erode base knowledge |
 | Loss | on every token | **answers only** | Training on prompt text is drift with nothing to learn |
 | EOS handling | **masked out (bug)** | trained | Qwen's pad id equals its EOS id; the old pipeline masked every EOS, so the model never learned to stop |
 | Embeddings | trained | **frozen** | 156M fewer trainable params, ~0.6 GB fewer fp32 grads, less drift |
 | Run length | hard `timeout` kill | **60-min budget**, clean stop | A timeout kill used to lose the whole run |
+| Data mix | weights flattened (bug) | **weights honoured** | One-word sentiment labels were ~78% of samples |
+| Fisher (EWC) | reopened all streams | **recent training windows** | 15.1 GB peak on a 16 GB runner; NaN risk with answer-only loss |
 | Local inference | CPU only | **Hexagon NPU** | `scripts/npu_export.py` + `scripts/npu_chat.py` |
 
 **Base model comparison** (base checkpoints, from the
@@ -135,7 +137,7 @@ Every hour (GitHub Actions, ubuntu-latest: 4 vCPU EPYC, 16 GB RAM)
 ├── train.py
 │     • Resume the checkpoint — or, if it came from a different BASE_MODEL,
 │       retire it and start from the new base
-│     • Stream 25 datasets (weighted round-robin), format as Instruction/Response
+│     • Stream 25 datasets (sampled by weight), format as Instruction/Response
 │     • Adafactor, fp32, effective batch 8, answer-only loss, embeddings frozen
 │     • EWC penalty anchors the top-8% most important weights from previous runs
 │     • Stop at 60 min (clean, at a step boundary) → compute Fisher → save
@@ -146,9 +148,11 @@ Every hour (GitHub Actions, ubuntu-latest: 4 vCPU EPYC, 16 GB RAM)
 
 Every run prints a header and a **cascade check** (the first batch's loss). Comet ML, if
 `COMET_API_KEY` is set, gets one continuous experiment across runs: `loss`, `perplexity`,
-`ewc_loss`, `lr`, `grad_norm` and **`tokens_per_sec`**. That last one is the number to watch
-after the v1.1.0 upgrade: the old bf16 setup ran at 1.0 tok/s, and fp32 should run roughly
-20x faster.
+`ewc_loss`, `lr`, `grad_norm` and **`tokens_per_sec`**. The old bf16 setup ran at 1.0 tok/s;
+the v1.1.0 dry run measured **27 tok/s** (~125 optimizer steps per 60-minute run).
+
+To test a config change without touching the live checkpoint, dispatch the workflow on a
+branch with `dry_run: true`; see [training_pipeline.md](docs/training_pipeline.md#dry-runs).
 
 Full pipeline, memory model and failure handling: [docs/training_pipeline.md](docs/training_pipeline.md).
 
@@ -164,7 +168,7 @@ Everything is an environment variable; CI values live in
 | `BASE_MODEL` | `Qwen/Qwen3-0.6B-Base` | Base model; changing it triggers a clean restart |
 | `DTYPE` | `float32` | Use `bfloat16` only on CPUs with native bf16 (AVX512-BF16/AMX) |
 | `TRAIN_TIME_BUDGET_MIN` | `60` | Stop cleanly after N minutes (0 = no budget) |
-| `MAX_STEPS` | `80` | Upper bound on optimizer steps per run |
+| `MAX_STEPS` | `130` | Upper bound on optimizer steps per run |
 | `BATCH_SIZE` × `GRAD_ACCUM` | `1` × `8` | Effective batch 8 |
 | `LEARNING_RATE` | `3e-5` | Peak LR (per-run warmup + cosine) |
 | `BLOCK_SIZE` | `256` | Max tokens per example |

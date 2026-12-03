@@ -250,3 +250,34 @@ class TestGuardStillSavesFisher:
         trainer.train()
         assert trainer.run_step == 0
         assert os.path.exists(tmp_path / "ewc_state.pt")
+
+
+class TestPrefetch:
+    def test_prefetch_materialises_exact_count_and_closes_streams(self, monkeypatch):
+        from meridian.data import pipeline as pl
+
+        closed = []
+
+        def fake_stream(cfg):
+            def gen():
+                try:
+                    for _ in range(10_000):
+                        yield {"t": "word"}
+                finally:
+                    closed.append(cfg["name"])
+
+            return gen()
+
+        monkeypatch.setattr(
+            pl.FinanceDataPipeline,
+            "DATASETS",
+            [{"name": "a", "split": "train", "config": None, "text_field": "t", "weight": 1.0}],
+        )
+        monkeypatch.setattr(
+            pl.FinanceDataPipeline, "_load_stream", lambda self, cfg: fake_stream(cfg)
+        )
+        dl = pl.create_dataloader(_ToyTokenizer(), batch_size=1, block_size=16, prefetch=37)
+
+        assert closed == ["a"]  # stream closed before training starts
+        assert sum(1 for _ in dl) == 37
+        assert sum(1 for _ in dl) == 37  # replayable (Fisher fallback)

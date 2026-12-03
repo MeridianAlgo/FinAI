@@ -22,6 +22,8 @@ Weights rebalanced in v6.0.0:
 
 from __future__ import annotations
 
+import gc
+import itertools
 import os
 import random
 import time
@@ -796,14 +798,73 @@ class _IterableDataset(torch.utils.data.IterableDataset):
         return self.gen_fn()
 
 
+def _rss_gb() -> float:
+    try:
+        import psutil
+
+        return psutil.virtual_memory().used / 1e9
+    except Exception:
+        return float("nan")
+
+
+def _release_freed_memory() -> None:
+    """Hand memory freed by closed streams back to the OS (best effort).
+
+    Arrow keeps decoded Parquet buffers in its own pool, and glibc keeps freed heap
+    pages; both would otherwise stay in RSS and count against the RAM guards.
+    """
+    gc.collect()
+    try:
+        import pyarrow as pa
+
+        pa.default_memory_pool().release_unused()
+    except Exception:
+        pass
+    try:
+        import ctypes
+
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except Exception:
+        pass
+
+
+def prefetch_examples(pipeline: "FinanceDataPipeline", n: int) -> list:
+    """Pull ``n`` tokenized examples, then close every dataset stream.
+
+    Streaming ~25 datasets *while* training let Arrow row-group memory grow under the
+    model: measured 13.0 -> 14.5 GB in 6 minutes on the 16 GB runner, which tripped the
+    RAM guard after 16 steps. A run needs only ``max_steps x grad_accum x batch``
+    examples (~1k sequences, a few MB of token ids), so fetch them up front and free the
+    streams before the first forward pass.
+    """
+    t0, before = time.time(), _rss_gb()
+    gen = pipeline.stream()
+    examples = list(itertools.islice(gen, n))
+    peak = _rss_gb()
+    gen.close()  # runs the generator's cleanup: every stream iterator is dropped
+    del gen
+    _release_freed_memory()
+    print(
+        f"  [DATA] Prefetched {len(examples):,} examples in {time.time() - t0:.0f}s; "
+        f"streams closed. RSS {before:.1f} -> {peak:.1f} GB (peak) -> {_rss_gb():.1f} GB"
+    )
+    return examples
+
+
 def create_dataloader(
     tokenizer,
     batch_size: int = 2,
     block_size: int = 512,
     skip_items: int = 0,
     max_bytes: int = 15 * 1024 * 1024,
+    prefetch: int = 0,
 ) -> torch.utils.data.DataLoader:
-    """Create the finance-focused training DataLoader."""
+    """Create the finance-focused training DataLoader.
+
+    With ``prefetch > 0`` the first ``prefetch`` examples are materialised and the
+    streams closed before training (see :func:`prefetch_examples`); iterating the loader
+    again (e.g. for a Fisher fallback) replays the same examples without network access.
+    """
     pipeline = FinanceDataPipeline(
         tokenizer=tokenizer,
         block_size=block_size,
@@ -811,7 +872,11 @@ def create_dataloader(
         max_bytes_per_run=max_bytes,
     )
 
-    dataset = _IterableDataset(pipeline.stream)
+    if prefetch > 0:
+        examples = prefetch_examples(pipeline, prefetch)
+        dataset = _IterableDataset(lambda: iter(examples))
+    else:
+        dataset = _IterableDataset(pipeline.stream)
 
     def collate_fn(batch):
         pad_id = tokenizer.pad_token_id

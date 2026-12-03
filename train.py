@@ -322,12 +322,19 @@ def main():
         ewc_lambda=float(os.getenv("EWC_LAMBDA", "200.0")),
         ewc_samples=int(os.getenv("EWC_SAMPLES", "20")),
     )
+    # Fetch exactly the examples this run can consume, then close the dataset streams so
+    # their Arrow buffers don't grow under the model during training (PREFETCH_DATA=0
+    # streams live instead, as before v1.1.0).
+    prefetch = 0
+    if os.getenv("PREFETCH_DATA", "1") == "1":
+        prefetch = max_steps * train_config.gradient_accumulation_steps * batch_size
     dataloader = create_dataloader(
         tokenizer,
         batch_size=batch_size,
         block_size=block_size,
         skip_items=processed_items,
         max_bytes=max_bytes,
+        prefetch=prefetch,
     )
 
     # 7. Trainer (+ restore step counter when resuming the same base)

@@ -53,7 +53,9 @@ weights stay in the repo's git history.
 
 ### 4. Data (`meridian/data/pipeline.py`)
 
-25 HuggingFace datasets are streamed, never downloaded in full, in a weighted round-robin:
+25 HuggingFace datasets are streamed, never downloaded in full. Each example is drawn from a
+dataset chosen at random **in proportion to its weight** (renormalised over the datasets
+that loaded; seeded per run):
 
 | Dataset | Weight | Content |
 |:---|---:|:---|
@@ -87,6 +89,12 @@ v1.1.0:
 Templated classification items with no label are dropped (they used to teach the model to
 answer with nothing). Items whose prompt fills the whole block are dropped too.
 
+> **Mix bug fixed in v1.1.0.** The old round-robin gave each dataset `max(1, int(weight*10))`
+> slots, so ~20 classification sets at weight 0.01 got a slot each, the same as datasets
+> weighted 10–20x higher. One-word sentiment labels were ~78% of samples, and
+> `finance-alpaca` (26%) got 7%. Combined with answer-only loss, the first dry run's model
+> answered "Explain compound interest briefly." with `positive`.
+
 Each run shuffles with a seed derived from the cursor (`processed_items % 100000`), so
 consecutive runs see different samples without paying for `dataset.skip(N)`. Intake is
 capped at `MAX_BYTES` per run. At most `MAX_HEAVY_CONCURRENT` heavy datasets stream at
@@ -106,12 +114,26 @@ once, rotated per run, because their multi-GB Parquet row-groups dominated RAM.
 
 ### 6. EWC (`meridian/training/ewc.py`)
 
-After training, the diagonal Fisher information is estimated on `EWC_SAMPLES` batches
-(truncated to `FISHER_SEQ_LEN` tokens). Only the top `FISHER_TOP_K_RATIO` (8%) of entries
+After training, the diagonal Fisher information is estimated on the last `EWC_SAMPLES`
+training micro-batches, kept in memory during the loop. Each is cropped to the
+`FISHER_SEQ_LEN` tokens ending at its last supervised token, because cropping the start
+would keep only masked prompt tokens and give a NaN loss. Non-finite samples are skipped.
+Reopening the data streams for Fisher, as before, doubled pipeline memory (15.1 GB peak
+measured). Only the top `FISHER_TOP_K_RATIO` (8%) of entries
 are kept, together with those weights' current values, in `ewc_state.pt`. The next run
 adds `λ/2 · Σ F_i (θ_i − θ*_i)²` with `λ = EWC_LAMBDA` (200), anchoring the weights
 that mattered most. Frozen parameters are skipped. A state file that doesn't match the
 model (e.g. after a base switch) is dropped.
+
+### Dry runs
+
+`workflow_dispatch` with **`dry_run: true`** runs the whole job with production settings but
+skips the Hub upload, the git sync and the failure issue. Use it on a branch to validate a
+config change before it touches the live checkpoint:
+
+```bash
+gh workflow run train.yml --ref my-branch -f dry_run=true -f time_budget_min=60
+```
 
 ### 7. Save, upload, smoke test, sync
 
@@ -123,21 +145,24 @@ greedy-decodes two finance prompts as a collapse check, and commits `dataset_sta
 
 ---
 
-## Memory model (16 GB runner, fp32, Qwen3-0.6B)
+## Memory (16 GB runner, fp32, Qwen3-0.6B)
 
-| Component | Approx. |
+Measured on the v1.1.0 dry run ([run 47029741584](https://github.com/MeridianAlgo/FinAI/actions/runs/47029741584)):
+
+| Point | RSS (psutil `used`) |
 |:---|---:|
-| Weights (596M × 4 B) | 2.4 GB |
-| Gradients (440M trainable × 4 B; embeddings frozen) | 1.8 GB |
-| Adafactor state | < 0.1 GB |
-| Activations + logits at block 256, batch 1 | ~1 GB |
-| Streaming pipeline (Arrow row-groups, shuffle buffers) | ~4–5 GB |
-| **Total** | **~10–11 GB** |
+| Model loaded, before streaming | 4.0 GB |
+| Training, after warm-up | 13.0 GB |
+| Training, after 30 min | 13.9 GB (creeps ~0.03 GB/min) |
+| Fisher (old: reopening streams) | 15.1 GB peak, now avoided |
 
-These are estimates, not measurements, and the first v1.1.0 runs are the measurement. The
-guards stay in place: the **soft cap** (`SOFT_RAM_GB` 12.5 / `SOFT_RAM_PCT` 80) truncates
-sequences by 25% per trigger, down to `MIN_THROTTLE_SEQ_LEN`. The **hard guard**
-(`MAX_RAM_GB` 14.5) saves weights and stops before the kernel OOM-kills the job (exit 143).
+The ~9 GB on top of the weights is gradients (1.8 GB), activations and logits, and mostly
+the streaming pipeline's Arrow row-groups. It is a baseline, not activation peaks, so
+truncating sequences does not reduce it. CI therefore sets the **soft cap**
+(`SOFT_RAM_GB` 14.0 / `SOFT_RAM_PCT` 84, sequence truncation) just under the **hard guard**
+(`MAX_RAM_GB` 14.5). When the hard guard trips, the loop stops at once, then Fisher is
+computed (the pipeline is freed first: RSS fell to 9.9 GB) and the checkpoint is saved.
+`MALLOC_ARENA_MAX=2` limits glibc arena fragmentation, a common cause of slow RSS creep.
 
 ---
 
@@ -146,10 +171,10 @@ sequences by 25% per trigger, down to `MIN_THROTTLE_SEQ_LEN`. The **hard guard**
 | Setup | tok/s on the runner | Source |
 |:---|---:|:---|
 | v1.0.x: Qwen2.5-0.5B, bf16, batch 1, accum 2 | **1.0** | Measured (Comet, benchmark control) |
-| v1.1.0: Qwen3-0.6B, fp32, embeddings frozen | ~20–30 expected | Estimated: ~3.3 GFLOP/token at the measured 80–118 GFLOP/s |
+| v1.1.0: Qwen3-0.6B, fp32, embeddings frozen, accum 8 | **27** | Measured (dry run, steady state) |
 
-Watch `tokens_per_sec` in Comet, or the `| N tok/s` field in the step log, on the first
-v1.1.0 runs to confirm.
+That is ~28 s per optimizer step, so a 60-minute budget commits ~125 steps (~85k tokens),
+about 18x the tokens of a v1.0.x run.
 
 ---
 
@@ -165,7 +190,7 @@ CI values are in `train.yml`; defaults apply when unset.
 | `TOKENIZER_ID` | `BASE_MODEL` | – | Tokenizer override (fresh starts only) |
 | `DTYPE` | `float32` | `float32` | `bfloat16` only on CPUs with native bf16 |
 | `FREEZE_EMBEDDINGS` | `1` | `1` | Freeze tied embedding / LM head |
-| `MAX_STEPS` | `50` | `80` | Max optimizer steps per run |
+| `MAX_STEPS` | `50` | `130` | Max optimizer steps per run |
 | `TRAIN_TIME_BUDGET_MIN` | `0` (off) | `60` | Clean stop after N minutes |
 | `BATCH_SIZE` | `1` | `1` | Sequences per micro-step |
 | `GRAD_ACCUM` | `8` | `8` | Micro-steps per optimizer step |
@@ -194,8 +219,8 @@ CI values are in `train.yml`; defaults apply when unset.
 |:---|:---|:---|:---|
 | `USE_EWC` | `1` | `1` | Enable EWC |
 | `EWC_LAMBDA` | `200` | `200` | Penalty strength |
-| `EWC_SAMPLES` | `20` | `20` | Batches for Fisher estimation |
-| `FISHER_SEQ_LEN` | `64` | `64` | Tokens per Fisher batch |
+| `EWC_SAMPLES` | `20` | `20` | Recent training micro-batches used for Fisher |
+| `FISHER_SEQ_LEN` | `64` | `64` | Tokens per Fisher window (ending at the answer) |
 | `FISHER_TOP_K_RATIO` | `0.08` | `0.08` | Fraction of Fisher entries kept |
 | `SKIP_FISHER` | `0` | `0` | Skip Fisher (next run has no EWC anchor) |
 | `FREE_OPTIMIZER_BEFORE_FISHER` | `1` | `1` | Free optimizer RAM first |
@@ -206,7 +231,8 @@ CI values are in `train.yml`; defaults apply when unset.
 |:---|:---|:---|:---|
 | `HARD_RAM_GUARD` | `0` | `1` | Enable the hard stop |
 | `MAX_RAM_GB` / `MAX_RAM_PCT` | off | `14.5` / – | Hard-stop thresholds |
-| `SOFT_RAM_GB` / `SOFT_RAM_PCT` | off | `12.5` / `80` | Sequence-truncation thresholds |
+| `SOFT_RAM_GB` / `SOFT_RAM_PCT` | off | `14.0` / `84` | Sequence-truncation thresholds |
+| `MALLOC_ARENA_MAX` | glibc default | `2` | Limit malloc arenas (RSS creep) |
 | `MIN_THROTTLE_SEQ_LEN` | `128` | `64` | Floor for truncation |
 | `GC_EVERY_STEPS` / `GC_EVERY_MICROSTEPS` | `5` / `4` | `2` / `4` | Python GC cadence |
 | `SKIP_OPTIMIZER_SAVE` | `0` | `1` | Don't save optimizer state mid-run |

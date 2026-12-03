@@ -57,11 +57,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - **`DTYPE` bfloat16 → float32** in `train.yml`. The runner's EPYC 7763 has no
   AVX512-BF16/AMX, so bf16 was emulated in software: measured 1.0 tok/s, with fp32 20x
-  faster (benchmark of 2026-08-12). Expected throughput for Qwen3-0.6B fp32 is ~20–30
-  tok/s; confirm with `tokens_per_sec` on the first runs.
+  faster (benchmark of 2026-08-12). **Measured on CI: 27 tok/s** for Qwen3-0.6B in fp32.
 - **Clean time budget** (`TRAIN_TIME_BUDGET_MIN=60`): the trainer stops at a step boundary
   and still computes Fisher and saves. Before, the workflow's `timeout 4800` killed the
-  process and lost the run. `MAX_STEPS` 150 → 80 as an upper bound.
+  process and lost the run. `MAX_STEPS` 150 → 130 as an upper bound.
 - Removed `train.py`'s own gradient-checkpointing toggle (it defaulted *on*, contradicting
   the trainer's documented *off* default); `GRADIENT_CHECKPOINTING` is now read in one place.
 
@@ -76,6 +75,30 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   runner.
 - `docs/npu.md`: setup, verification status and pitfalls.
 
+### Fixed — found by the CI dry run
+
+The first full dry run of 1.1.0 on the real runner ([run 47029741584](https://github.com/MeridianAlgo/FinAI/actions/runs/47029741584))
+measured **27 tok/s** (up from 1.0) and completed 80 steps, Fisher and save in 40 minutes.
+It also surfaced three problems, fixed before release:
+
+- **The data mix ignored its weights.** The round-robin gave each dataset
+  `max(1, int(weight*10))` slots, so ~20 classification sets at weight 0.01 got as many slots
+  as datasets weighted 10–20x higher. One-word labels were ~78% of samples, and with
+  answer-only loss the model answered "Explain compound interest briefly." with
+  `positive`. Datasets are now sampled in proportion to their weights.
+- **Fisher peaked at 15.1 GB of 16.8 GB.** It reopened every data stream to draw 20 batches,
+  and it cropped each batch to its *first* 64 tokens, which under answer-only loss are all
+  masked prompt (a NaN loss). Fisher now uses the last 20 training micro-batches, cropped to
+  the window ending at the answer, and skips non-finite samples.
+- **The soft RAM cap fired on 298 batches for nothing.** RSS is a ~13 GB baseline (model +
+  pipeline), not activation peaks, so truncating sequences didn't lower it. The soft cap
+  moved to 14.0 GB (just under the 14.5 GB hard guard), and `MALLOC_ARENA_MAX=2` was added
+  against the ~0.03 GB/min creep. A hard-guard stop now still computes Fisher and saves,
+  instead of returning without an EWC anchor.
+- `MAX_STEPS` 80 → 130, so the 60-minute budget is the binding limit (~125 steps).
+- `train.yml` gained `dry_run` and `time_budget_min` dispatch inputs. A dry run trains with
+  production settings but skips the Hub upload, git sync and failure issue.
+
 ### Docs
 
 - README, model card, `architecture.md`, `training_pipeline.md` and `setup_and_usage.md`
@@ -86,7 +109,9 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Tests
 
 - New: EOS is supervised and attended, prompt masking, the `LOSS_ON_PROMPT` flag, dropping
-  unlabeled template items and over-long prompts, collate padding, and the time budget.
+  unlabeled template items and over-long prompts, collate padding, the time budget, the
+  base-switch helpers, weighted sampling (fails on the old round-robin with a 0.50 share),
+  the Fisher window, and Fisher still being saved after a RAM-guard stop.
 
 ---
 
