@@ -147,22 +147,26 @@ greedy-decodes two finance prompts as a collapse check, and commits `dataset_sta
 
 ## Memory (16 GB runner, fp32, Qwen3-0.6B)
 
-Measured on the v1.1.0 dry run ([run 47029741584](https://github.com/MeridianAlgo/FinAI/actions/runs/47029741584)):
+A run needs only `MAX_STEPS × GRAD_ACCUM × BATCH_SIZE` examples (1,600 at the CI
+defaults, a few MB of token ids). So `train.py` **prefetches** exactly that many, then
+closes every dataset stream and returns Arrow's and glibc's freed memory to the OS before
+the first forward pass (`PREFETCH_DATA=1`, the default; `0` streams live as before).
 
-| Point | RSS (psutil `used`) |
-|:---|---:|
-| Model loaded, before streaming | 4.0 GB |
-| Training, after warm-up | 13.0 GB |
-| Training, after 30 min | 13.9 GB (creeps ~0.03 GB/min) |
-| Fisher (old: reopening streams) | 15.1 GB peak, now avoided |
+Measured on CI (`psutil` `used`):
 
-The ~9 GB on top of the weights is gradients (1.8 GB), activations and logits, and mostly
-the streaming pipeline's Arrow row-groups. It is a baseline, not activation peaks, so
-truncating sequences does not reduce it. CI therefore sets the **soft cap**
-(`SOFT_RAM_GB` 14.0 / `SOFT_RAM_PCT` 84, sequence truncation) just under the **hard guard**
-(`MAX_RAM_GB` 14.5). When the hard guard trips, the loop stops at once, then Fisher is
-computed (the pipeline is freed first: RSS fell to 9.9 GB) and the checkpoint is saved.
-`MALLOC_ARENA_MAX=2` limits glibc arena fragmentation, a common cause of slow RSS creep.
+| Point | Streaming live ([dry run 1](https://github.com/MeridianAlgo/FinAI/actions/runs/47029741584), [2](https://github.com/MeridianAlgo/FinAI/actions/runs/47035794388)) | Prefetched ([dry run 3](https://github.com/MeridianAlgo/FinAI/actions/runs/47037717733)) |
+|:---|---:|---:|
+| Model loaded | 4.0 GB | 3.9 GB |
+| Data fetch peak | n/a | 9.4 GB, then 4.3 GB after streams close |
+| Training | 13.0 → 14.5 GB, creeping; guard tripped in run 2 | **7.5–8.0 GB, flat** |
+| Fisher | 15.1 GB (reopened streams) | 8.0 GB |
+| Throughput | 20–27 tok/s | **70 tok/s** |
+
+The streams' Arrow row-groups were the memory, and competing with them for memory
+bandwidth was most of the slowdown. The guards stay as a backstop: the **soft cap**
+(`SOFT_RAM_GB` 14.0 / `SOFT_RAM_PCT` 84) truncates sequences, and the **hard guard**
+(`MAX_RAM_GB` 14.5) stops the loop at once. Fisher is then still computed and the
+checkpoint saved. `MALLOC_ARENA_MAX=2` limits glibc arena fragmentation.
 
 ---
 
@@ -171,10 +175,11 @@ computed (the pipeline is freed first: RSS fell to 9.9 GB) and the checkpoint is
 | Setup | tok/s on the runner | Source |
 |:---|---:|:---|
 | v1.0.x: Qwen2.5-0.5B, bf16, batch 1, accum 2 | **1.0** | Measured (Comet, benchmark control) |
-| v1.1.0: Qwen3-0.6B, fp32, embeddings frozen, accum 8 | **27** | Measured (dry run, steady state) |
+| v1.1.0, streaming live during training | 27 | Measured (dry run 1) |
+| v1.1.0: Qwen3-0.6B, fp32, embeddings frozen, accum 8, prefetched data | **70** | Measured (dry run 3, steady state) |
 
-That is ~28 s per optimizer step, so a 60-minute budget commits ~125 steps (~85k tokens),
-about 18x the tokens of a v1.0.x run.
+That is ~16.7 s per optimizer step. 130 steps (148k tokens) took 36 minutes, so the
+60-minute budget commits ~200 steps, about 50x the tokens of a v1.0.x run.
 
 ---
 
@@ -190,7 +195,8 @@ CI values are in `train.yml`; defaults apply when unset.
 | `TOKENIZER_ID` | `BASE_MODEL` | – | Tokenizer override (fresh starts only) |
 | `DTYPE` | `float32` | `float32` | `bfloat16` only on CPUs with native bf16 |
 | `FREEZE_EMBEDDINGS` | `1` | `1` | Freeze tied embedding / LM head |
-| `MAX_STEPS` | `50` | `130` | Max optimizer steps per run |
+| `MAX_STEPS` | `50` | `200` | Max optimizer steps per run |
+| `PREFETCH_DATA` | `1` | `1` | Fetch the run's examples up front, close streams before training |
 | `TRAIN_TIME_BUDGET_MIN` | `0` (off) | `60` | Clean stop after N minutes |
 | `BATCH_SIZE` | `1` | `1` | Sequences per micro-step |
 | `GRAD_ACCUM` | `8` | `8` | Micro-steps per optimizer step |

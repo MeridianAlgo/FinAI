@@ -41,7 +41,8 @@ to keep what the base model already knows. The trained model runs locally on a
 | Change | Before | After | Why |
 |:---|:---|:---|:---|
 | Base model | Qwen2.5-0.5B | **Qwen3-0.6B-Base** | Stronger base at the same scale; has an NPU compile path |
-| Training dtype (CI) | bfloat16 | **float32** | The runner CPU has no bf16 hardware: **1.0 → 27 tok/s** measured on CI |
+| Training dtype (CI) | bfloat16 | **float32** | The runner CPU has no bf16 hardware: 1.0 → 27 tok/s measured on CI |
+| Data loading | streamed during training | **prefetched, streams closed** | RAM 13–14.5 GB → 8 GB flat; 27 → **70 tok/s** |
 | Effective batch | 2 | **8** | Batch-1/2 updates were noisy enough (grad norm ~170) to erode base knowledge |
 | Loss | on every token | **answers only** | Training on prompt text is drift with nothing to learn |
 | EOS handling | **masked out (bug)** | trained | Qwen's pad id equals its EOS id; the old pipeline masked every EOS, so the model never learned to stop |
@@ -149,7 +150,7 @@ Every hour (GitHub Actions, ubuntu-latest: 4 vCPU EPYC, 16 GB RAM)
 Every run prints a header and a **cascade check** (the first batch's loss). Comet ML, if
 `COMET_API_KEY` is set, gets one continuous experiment across runs: `loss`, `perplexity`,
 `ewc_loss`, `lr`, `grad_norm` and **`tokens_per_sec`**. The old bf16 setup ran at 1.0 tok/s;
-the v1.1.0 dry run measured **27 tok/s** (~125 optimizer steps per 60-minute run).
+the v1.1.0 dry run measured **70 tok/s** (~200 optimizer steps per 60-minute run, RAM flat at ~8 GB).
 
 To test a config change without touching the live checkpoint, dispatch the workflow on a
 branch with `dry_run: true`; see [training_pipeline.md](docs/training_pipeline.md#dry-runs).
@@ -168,7 +169,7 @@ Everything is an environment variable; CI values live in
 | `BASE_MODEL` | `Qwen/Qwen3-0.6B-Base` | Base model; changing it triggers a clean restart |
 | `DTYPE` | `float32` | Use `bfloat16` only on CPUs with native bf16 (AVX512-BF16/AMX) |
 | `TRAIN_TIME_BUDGET_MIN` | `60` | Stop cleanly after N minutes (0 = no budget) |
-| `MAX_STEPS` | `130` | Upper bound on optimizer steps per run |
+| `MAX_STEPS` | `200` | Upper bound on optimizer steps per run |
 | `BATCH_SIZE` × `GRAD_ACCUM` | `1` × `8` | Effective batch 8 |
 | `LEARNING_RATE` | `3e-5` | Peak LR (per-run warmup + cosine) |
 | `BLOCK_SIZE` | `256` | Max tokens per example |

@@ -57,10 +57,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - **`DTYPE` bfloat16 → float32** in `train.yml`. The runner's EPYC 7763 has no
   AVX512-BF16/AMX, so bf16 was emulated in software: measured 1.0 tok/s, with fp32 20x
-  faster (benchmark of 2026-08-12). **Measured on CI: 27 tok/s** for Qwen3-0.6B in fp32.
+  faster (benchmark of 2026-08-12). **Measured on CI: 27 tok/s** for Qwen3-0.6B in fp32,
+  **70 tok/s** with prefetched data.
 - **Clean time budget** (`TRAIN_TIME_BUDGET_MIN=60`): the trainer stops at a step boundary
   and still computes Fisher and saves. Before, the workflow's `timeout 4800` killed the
-  process and lost the run. `MAX_STEPS` 150 → 130 as an upper bound.
+  process and lost the run. `MAX_STEPS` 150 → 200 as an upper bound.
 - Removed `train.py`'s own gradient-checkpointing toggle (it defaulted *on*, contradicting
   the trainer's documented *off* default); `GRADIENT_CHECKPOINTING` is now read in one place.
 
@@ -95,7 +96,14 @@ It also surfaced three problems, fixed before release:
   moved to 14.0 GB (just under the 14.5 GB hard guard), and `MALLOC_ARENA_MAX=2` was added
   against the ~0.03 GB/min creep. A hard-guard stop now still computes Fisher and saves,
   instead of returning without an EWC anchor.
-- `MAX_STEPS` 80 → 130, so the 60-minute budget is the binding limit (~125 steps).
+- **Streaming during training filled RAM.** Dry run 2 had the fixes above, and both smoke
+  prompts answered properly ("Compound interest is a financial concept where..."). But RSS
+  climbed 13.0 → 14.5 GB in 6 minutes and the hard guard stopped it after 16 steps. That
+  was a clean stop: Fisher and the save still ran. `train.py` now prefetches the run's
+  examples (`MAX_STEPS × GRAD_ACCUM`), closes the streams and releases Arrow and glibc
+  memory before training. Dry run 3: **RAM 7.5–8.0 GB flat, 70 tok/s, 130 steps in 36
+  min**, loss 3.23 → 1.33, both smoke prompts OK.
+- `MAX_STEPS` 80 → 200, so the 60-minute budget is the binding limit.
 - `train.yml` gained `dry_run` and `time_budget_min` dispatch inputs. A dry run trains with
   production settings but skips the Hub upload, git sync and failure issue.
 
@@ -111,7 +119,8 @@ It also surfaced three problems, fixed before release:
 - New: EOS is supervised and attended, prompt masking, the `LOSS_ON_PROMPT` flag, dropping
   unlabeled template items and over-long prompts, collate padding, the time budget, the
   base-switch helpers, weighted sampling (fails on the old round-robin with a 0.50 share),
-  the Fisher window, and Fisher still being saved after a RAM-guard stop.
+  the Fisher window, Fisher still being saved after a RAM-guard stop, and prefetch
+  (exact count, streams closed, replayable).
 
 ---
 
