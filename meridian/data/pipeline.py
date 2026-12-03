@@ -734,33 +734,24 @@ class FinanceDataPipeline:
             return
 
         total_bytes = 0
-        # Round-robin with weights
-        stream_indices = list(range(len(streams)))
-        weights = [streams[i][1]["weight"] for i in range(len(streams))]
+        # Weighted random sampling over the open streams, so each dataset's share of
+        # examples matches its configured weight (renormalised over what loaded). The old
+        # round-robin gave each dataset max(1, int(weight * 10)) slots, which flattened
+        # the mix: ~20 tiny classification sets at weight 0.01 each got a slot, the same
+        # as datasets weighted 10-20x higher, so one-word sentiment labels were ~78% of
+        # samples and finance-alpaca (26%) got 7%. Seeded for reproducible runs.
+        rng = random.Random(self.shuffle_seed)
+        active = list(range(len(streams)))
 
-        # Create weighted order: repeat indices based on weight
-        weighted_order = []
-        for idx, w in zip(stream_indices, weights):
-            count = max(1, int(w * 10))
-            weighted_order.extend([idx] * count)
-
-        order_idx = 0
-        exhausted = set()
-
-        while len(exhausted) < len(streams):
-            # Pick next stream based on weighted order
-            stream_idx = weighted_order[order_idx % len(weighted_order)]
-            order_idx += 1
-
-            if stream_idx in exhausted:
-                continue
-
+        while active:
+            weights = [streams[i][1]["weight"] for i in active]
+            stream_idx = rng.choices(active, weights=weights)[0]
             stream_iter, ds_config = streams[stream_idx]
 
             try:
                 item = next(stream_iter)
             except StopIteration:
-                exhausted.add(stream_idx)
+                active.remove(stream_idx)
                 continue
 
             prompt, completion = self._format_parts(item, ds_config)

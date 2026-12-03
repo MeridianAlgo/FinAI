@@ -186,3 +186,67 @@ class TestTimeBudget:
         trainer = MeridianTrainer(model, dataloader, cfg)
         trainer.train()
         assert trainer.run_step < 500
+
+
+class TestSamplingWeights:
+    def test_mix_follows_configured_weights(self, monkeypatch):
+        """One dataset at 0.26 next to two at 0.01 must get ~93% of samples.
+
+        The old round-robin gave each dataset max(1, int(w * 10)) slots: 2 vs 1 vs 1,
+        i.e. 50%, which is how one-word classification sets came to dominate training.
+        """
+        from meridian.data.pipeline import FinanceDataPipeline
+
+        pipe = FinanceDataPipeline(_ToyTokenizer(), block_size=16, max_bytes_per_run=10**9)
+        pipe.datasets = [
+            {"name": n, "split": "train", "config": None, "text_field": "t", "weight": w}
+            for n, w in [("big", 0.26), ("tiny1", 0.01), ("tiny2", 0.01)]
+        ]
+        monkeypatch.setattr(pipe, "_load_stream", lambda cfg: [{"t": cfg["name"]}] * 5000)
+        big_id = _ToyTokenizer()("big")["input_ids"][0]
+        stream = pipe.stream()
+        firsts = [int(next(stream)["input_ids"][0]) for _ in range(2000)]
+        share = sum(f == big_id for f in firsts) / len(firsts)
+        assert 0.89 < share < 0.96  # expected 0.26 / 0.28 = 0.929
+
+
+class TestFisherWindow:
+    def test_window_ends_at_last_supervised_token(self):
+        from meridian.training.ewc import fisher_window
+
+        ids = torch.arange(100).unsqueeze(0)
+        labels = torch.full_like(ids, -100)
+        labels[0, 90:96] = ids[0, 90:96]  # answer near the end, then padding
+        w = fisher_window(ids, labels, max_len=16)
+        assert w["input_ids"].shape[1] == 16
+        assert int(w["input_ids"][0, -1]) == 95
+        assert (w["labels"] != -100).sum() == 6
+
+    def test_unsupervised_batch_is_skipped(self):
+        from meridian.training.ewc import fisher_window
+
+        ids = torch.arange(10).unsqueeze(0)
+        assert fisher_window(ids, torch.full_like(ids, -100)) is None
+
+
+class TestGuardStillSavesFisher:
+    def test_ram_guard_stop_computes_fisher(self, small_setup, tmp_path, monkeypatch):
+        import os
+
+        model, dataloader, _ = small_setup
+        monkeypatch.setenv("HARD_RAM_GUARD", "1")
+        monkeypatch.setenv("MAX_RAM_PCT", "0.01")  # trips immediately
+        cfg = TrainingConfig(
+            batch_size=2,
+            gradient_accumulation_steps=1,
+            max_steps=10,
+            total_steps=10,
+            output_dir=str(tmp_path),
+            save_steps=100,
+            use_ewc=True,
+            ewc_samples=3,
+        )
+        trainer = MeridianTrainer(model, dataloader, cfg)
+        trainer.train()
+        assert trainer.run_step == 0
+        assert os.path.exists(tmp_path / "ewc_state.pt")

@@ -7,11 +7,46 @@ learned knowledge by penalizing changes to important parameters.
 
 from __future__ import annotations
 
+import math
 import os
-from typing import Dict
+from typing import Dict, Optional
 
 import torch
 import torch.nn as nn
+
+
+def fisher_window(
+    input_ids: torch.Tensor,
+    labels: torch.Tensor,
+    attention_mask: Optional[torch.Tensor] = None,
+    max_len: Optional[int] = None,
+) -> Optional[dict]:
+    """Return a short copy of a batch that still contains supervised tokens.
+
+    Fisher estimation runs on ``FISHER_SEQ_LEN`` tokens to keep it cheap. Cropping the
+    *start* of a sequence keeps only the prompt, which answer-only training masks to
+    ``-100``: the loss is then NaN and would poison the Fisher matrix. Instead, keep the
+    ``max_len`` tokens that end at the last supervised position. Returns ``None`` if no
+    token in the batch is supervised.
+    """
+    if max_len is None:
+        max_len = int(os.getenv("FISHER_SEQ_LEN", "64"))
+    if input_ids.dim() == 1:
+        input_ids, labels = input_ids.unsqueeze(0), labels.unsqueeze(0)
+        if attention_mask is not None:
+            attention_mask = attention_mask.unsqueeze(0)
+    supervised = (labels != -100).any(dim=0).nonzero()
+    if supervised.numel() == 0:
+        return None
+    end = int(supervised.max()) + 1
+    start = max(0, end - max_len)
+    window = {
+        "input_ids": input_ids[:, start:end].detach().clone(),
+        "labels": labels[:, start:end].detach().clone(),
+    }
+    if attention_mask is not None:
+        window["attention_mask"] = attention_mask[:, start:end].detach().clone()
+    return window
 
 
 class ElasticWeightConsolidation:
@@ -78,14 +113,22 @@ class ElasticWeightConsolidation:
             if isinstance(labels, list):
                 labels = torch.stack(labels)
 
-            max_fisher_len = int(os.getenv("FISHER_SEQ_LEN", "64"))
-            if input_ids.dim() == 2 and input_ids.size(1) > max_fisher_len:
-                input_ids = input_ids[:, :max_fisher_len]
-                labels = labels[:, :max_fisher_len]
+            window = fisher_window(input_ids, labels, batch.get("attention_mask"))
+            if window is None:
+                continue  # nothing supervised in this batch (answer-only loss)
+            input_ids, labels = window["input_ids"], window["labels"]
 
             try:
                 print(f"    [DEBUG] EWC Sample {count+1}: Forward pass...")
-                outputs = model(input_ids=input_ids, labels=labels)
+                outputs = model(
+                    input_ids=input_ids,
+                    attention_mask=window.get("attention_mask"),
+                    labels=labels,
+                )
+                if outputs.loss is not None and not math.isfinite(outputs.loss.item()):
+                    print(f"    [WARN] EWC Sample {count+1}: non-finite loss, skipped")
+                    del outputs, input_ids, labels
+                    continue
                 if outputs.loss is not None:
                     print(f"    [DEBUG] EWC Sample {count+1}: Backward pass...")
                     outputs.loss.backward()

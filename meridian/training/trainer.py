@@ -15,6 +15,7 @@ import json
 import math
 import os
 import time
+from collections import deque
 from dataclasses import dataclass
 from typing import Optional
 
@@ -29,7 +30,7 @@ try:
 except ImportError:
     HAS_COMET = False
 
-from meridian.training.ewc import ElasticWeightConsolidation
+from meridian.training.ewc import ElasticWeightConsolidation, fisher_window
 
 
 @dataclass
@@ -255,7 +256,7 @@ class MeridianTrainer:
         if (max_gb > 0 and used_gb >= max_gb) or (max_pct > 0 and mem.percent >= max_pct):
             print(
                 f"\n[GUARD] Memory limit reached ({used_gb:.1f}GB, {mem.percent:.1f}%). "
-                "Saving weights-only checkpoint and stopping early."
+                "Stopping early; Fisher + checkpoint are still saved."
             )
             return True
         return False
@@ -317,6 +318,11 @@ class MeridianTrainer:
 
         data_iter = iter(self.dataloader)
         first_batch_logged = False
+        stopped_by_guard = False
+        # Recent training windows, reused for Fisher estimation after the loop. Reopening
+        # the ~25 data streams just to draw 20 batches doubled pipeline RAM (measured
+        # 15.1 GB of 16.8 GB on the runner) and estimated Fisher on unrelated data.
+        fisher_cache: deque = deque(maxlen=max(1, self.config.ewc_samples))
 
         import gc
 
@@ -351,10 +357,8 @@ class MeridianTrainer:
                 if micro_gc_every > 0 and micro_step > 0 and (micro_step % micro_gc_every == 0):
                     gc.collect()
                 if self._memory_guard():
-                    self.save_checkpoint(self.config.output_dir, skip_optimizer=True)
-                    if self.experiment:
-                        self.experiment.end()
-                    return
+                    stopped_by_guard = True
+                    break
                 # Get batch
                 try:
                     dprint(f"  [DEBUG] Micro-step {micro_step}: Fetching batch...")
@@ -379,10 +383,8 @@ class MeridianTrainer:
 
                 # Hard-guard: check again after batch materialization (optional)
                 if self._memory_guard():
-                    self.save_checkpoint(self.config.output_dir, skip_optimizer=True)
-                    if self.experiment:
-                        self.experiment.end()
-                    return
+                    stopped_by_guard = True
+                    break
 
                 # Soft RAM cap: dynamically reduce sequence length instead of stopping the run.
                 # This reduces activation memory and keeps the process alive on 16GB runners.
@@ -405,10 +407,8 @@ class MeridianTrainer:
                 try:
                     # Hard-guard: check right before forward (optional)
                     if self._memory_guard():
-                        self.save_checkpoint(self.config.output_dir, skip_optimizer=True)
-                        if self.experiment:
-                            self.experiment.end()
-                        return
+                        stopped_by_guard = True
+                        break
 
                     dprint(f"  [DEBUG] Micro-step {micro_step}: Starting forward pass...")
                     outputs = self.model(
@@ -457,10 +457,8 @@ class MeridianTrainer:
                 # instead of being killed mid-pass.
                 if self._memory_guard():
                     del scaled_loss, outputs, loss
-                    self.save_checkpoint(self.config.output_dir, skip_optimizer=True)
-                    if self.experiment:
-                        self.experiment.end()
-                    return
+                    stopped_by_guard = True
+                    break
 
                 try:
                     dprint("  [DEBUG] Starting main backward pass...")
@@ -485,6 +483,11 @@ class MeridianTrainer:
                         dprint("  [DEBUG] Manual EWC gradients applied.")
                     except Exception as e:
                         print(f"[ERROR] Failed to apply manual EWC gradients: {e}")
+
+                if self.ewc is not None:
+                    window = fisher_window(input_ids, labels, attention_mask)
+                    if window is not None:
+                        fisher_cache.append(window)
 
                 accumulated_loss += loss.item()
                 del loss
@@ -598,10 +601,8 @@ class MeridianTrainer:
                         self.save_checkpoint(self.config.output_dir, skip_optimizer=skip_opt)
 
                     if self._memory_guard():
-                        self.save_checkpoint(self.config.output_dir, skip_optimizer=True)
-                        if self.experiment:
-                            self.experiment.end()
-                        return
+                        stopped_by_guard = True
+                        break
 
                     if self.run_step >= self.config.max_steps:
                         break
@@ -639,7 +640,8 @@ class MeridianTrainer:
 
             print("\n[EWC] Computing Fisher Information Matrix for next run...")
             self._log_memory()
-            self.ewc.compute_fisher(self.model, self.dataloader, self.config.ewc_samples)
+            fisher_source = list(fisher_cache) if fisher_cache else self.dataloader
+            self.ewc.compute_fisher(self.model, fisher_source, self.config.ewc_samples)
             ewc_path = os.path.join(self.config.output_dir, "ewc_state.pt")
             os.makedirs(self.config.output_dir, exist_ok=True)
             self.ewc.save(ewc_path)
@@ -649,7 +651,7 @@ class MeridianTrainer:
         elapsed = time.time() - start_time
         best_ppl = math.exp(min(self.best_loss, 20.0))
         print(f"\n{'=' * 70}")
-        print("  TRAINING COMPLETE")
+        print("  TRAINING COMPLETE" + (" (stopped early by RAM guard)" if stopped_by_guard else ""))
         print(
             f"  Steps: {self.run_step} | Time: {elapsed:.0f}s | Best loss: {self.best_loss:.4f} (PPL {best_ppl:.2f})"
         )

@@ -11,9 +11,9 @@ on:
         type: boolean
         default: false
       max_steps:
-        description: 'Max optimizer steps per run (default: 80; the 60-min time budget usually stops first)'
+        description: 'Max optimizer steps per run (default: 130; the 60-min time budget usually stops first)'
         type: string
-        default: '80'
+        default: '130'
       time_budget_min:
         description: 'Training time budget in minutes (default: 60)'
         type: string
@@ -218,19 +218,24 @@ jobs:
           DTYPE: 'float32'
           SKIP_OPTIMIZER_SAVE: '1'
           HARD_RAM_GUARD: '1'
-          # The real OOM cause was the data pipeline, not the model: 25 streaming datasets
-          # each with a 2000-item shuffle buffer grew RSS past 15GB. With SHUFFLE_BUFFER
-          # small (below), steady usage is ~10-11GB, so these caps give room to actually
-          # train and only intervene near a genuine OOM. (model step peak ~5.75GB RSS,
-          # pipeline ~5GB — both measured.)
+          # Measured on the v1.1.0 dry run (Qwen3-0.6B, fp32): RSS sits at 13.0 GB after
+          # warm-up and creeps ~0.03 GB/min. That level is the model + streaming pipeline
+          # baseline, not activations, so truncating sequences (the soft cap) cannot lower
+          # it. At the old 12.5 GB soft cap it truncated 298 batches for nothing. The soft
+          # cap now only acts near the hard guard; the hard guard stops the loop cleanly
+          # and still computes Fisher + saves.
           MAX_RAM_GB: '14.5'
-          SOFT_RAM_GB: '12.5'
-          SOFT_RAM_PCT: '80'
+          SOFT_RAM_GB: '14.0'
+          SOFT_RAM_PCT: '84'
+          # glibc gives every thread its own malloc arena; with torch's thread pool plus
+          # Arrow decoding, freed memory fragments across arenas and RSS creeps. Two
+          # arenas keep it compact at negligible speed cost.
+          MALLOC_ARENA_MAX: '2'
           MIN_THROTTLE_SEQ_LEN: '64'
           # Streaming-shuffle look-ahead per dataset; small because ~25 run concurrently.
           SHUFFLE_BUFFER: '128'
           DEBUG_STEPS: '0'
-          MAX_STEPS: ${{ github.event.inputs.max_steps || '80' }}
+          MAX_STEPS: ${{ github.event.inputs.max_steps || '130' }}
           # Stop cleanly at a step boundary after 60 min, then compute Fisher and save.
           # The outer `timeout 4800` below is now only a last-resort backstop; before
           # this budget existed, hitting it killed the process and lost the whole run.
@@ -238,7 +243,8 @@ jobs:
           TOTAL_STEPS: '100000'
           # Effective batch 8 (1 x 8). Batch-1 updates (grad norms ~170, loss swinging
           # 0.7<->3.6) were what eroded base knowledge. accum=2 was the most bf16 could
-          # afford; at fp32 speed, 8 micro-steps per update still commits ~60 steps/run.
+          # afford; at fp32 speed (measured 27 tok/s, ~28 s per step) a 60-min run
+          # commits ~125 steps.
           GRAD_ACCUM: '8'
           BATCH_SIZE: '1'
           LEARNING_RATE: '3e-5'
