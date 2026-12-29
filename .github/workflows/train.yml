@@ -37,12 +37,12 @@ jobs:
     runs-on: ubuntu-latest
     environment: HuggingFace Hub
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           token: ${{ secrets.GH_PAT }}
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: '3.11'
 
@@ -79,13 +79,13 @@ jobs:
       HF_HUB_DOWNLOAD_TIMEOUT: '60'
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
           token: ${{ secrets.GH_PAT }}
 
       - name: Set up Python 3.11
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: '3.11'
           cache: 'pip'
@@ -96,7 +96,7 @@ jobs:
       # entry and silently discarded whatever it downloaded. Rotating the key and
       # recovering the newest entry via restore-keys makes the cache actually roll forward.
       - name: Cache HuggingFace assets
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ${{ github.workspace }}/.hf_cache
           key: hf-cache-qwen3-0.6b-v1-${{ github.run_id }}
