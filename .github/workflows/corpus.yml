@@ -51,10 +51,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Set up Python 3.11
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: '3.11'
           cache: 'pip'
@@ -84,7 +84,7 @@ jobs:
             --sweep ${{ github.event.inputs.vocab_sweep || '8192 16384 32768' }}
 
       - name: Upload tokenizer
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: meridian-tokenizer
           path: |
@@ -98,10 +98,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 300
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Set up Python 3.11
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: '3.11'
           cache: 'pip'
@@ -112,7 +112,7 @@ jobs:
           pip install torch transformers tokenizers datasets numpy huggingface_hub
 
       - name: Download tokenizer
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: meridian-tokenizer
 
@@ -132,7 +132,7 @@ jobs:
 
       - name: Upload manifest
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: corpus-manifest
           path: corpus/manifest.json
