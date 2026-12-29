@@ -1,17 +1,17 @@
 # Meridian.AI - Finance LLM Dependencies
 # Floors track the tested stack (transformers 5.x / torch 2.12 / hub 1.x).
-torch>=2.6.0
-transformers>=5.0.0
-datasets>=2.18.0
-tokenizers>=0.20.0
-safetensors>=0.4.0
-huggingface_hub>=1.0.0
-sentencepiece>=0.2.0
-accelerate>=1.0.0
-comet-ml>=3.35.0
-python-dotenv>=1.0.0
-numpy>=1.24.0
-pyyaml>=6.0
-tqdm>=4.66.0
-requests>=2.31.0
-psutil>=5.9.0
+torch>=2.14.1
+transformers>=5.20.2
+datasets>=5.2.0
+tokenizers>=0.23.3
+safetensors>=0.8.0
+huggingface_hub>=2.8.0
+sentencepiece>=0.2.3
+accelerate>=1.15.0
+comet-ml>=3.59.1
+python-dotenv>=1.2.5
+numpy>=2.2.6
+pyyaml>=6.0.5
+tqdm>=4.70.2
+requests>=2.34.2
+psutil>=7.2.2
